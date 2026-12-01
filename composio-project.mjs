@@ -26,7 +26,8 @@ const profile = path.resolve(process.env.CODEX_HOME || path.join(homedir(), '.co
 const office = fileURLToPath(new URL('.', import.meta.url));
 export const officeUser = 'office_' + createHash('sha256').update(JSON.stringify([profile, office])).digest('hex').slice(0, 32);
 export const projectCredential = () => new AsyncEntry('Agents Office Composio', officeUser);
-export const projectKey = async () => process.env.COMPOSIO_API_KEY || await projectCredential().getPassword().catch(() => null);
+export const projectKey = async () => process.env.COMPOSIO_API_KEY ||
+  (process.env.AO_CLOUD === '1' || process.env.RENDER === 'true' ? null : await projectCredential().getPassword().catch(() => null));
 
 export async function platform() {
   const apiKey = await projectKey();
@@ -54,10 +55,10 @@ export async function accountsFor(id, includeInactive = false) {
   let cursor;
   do {
     const page = await client.connectedAccounts.list({ userIds: [officeUser], toolkitSlugs: [id], limit: 100, cursor,
-      ...(!includeInactive && { statuses: ['ACTIVE'] }) });
+      ...(!includeInactive && { statuses: ['ACTIVE'] }) }, { signal: AbortSignal.timeout(12000) });
     for (const a of page.items) {
       if (a.toolkit.slug === id && (includeInactive || (a.status === 'ACTIVE' && !a.isDisabled))) {
-        accounts.push({ id: a.id, name: a.state?.val?.displayName || a.alias || a.wordId || a.id });
+        accounts.push({ id: a.id, name: a.state?.val?.displayName || a.alias || a.wordId || a.id, status: a.status, disabled: !!a.isDisabled });
       }
     }
     cursor = page.nextCursor;
@@ -71,7 +72,7 @@ export async function effectiveAccount(id) {
 export async function addAccount(id) {
   const client = await platform();
   const session = await client.create(officeUser, { toolkits: [id], multiAccount: { enable: true } });
-  const link = await session.authorize(id);
+  const link = await session.authorize(id, {}, { signal: AbortSignal.timeout(12000) });
   return { account: link.id, url: link.redirectUrl };
 }
 export async function toolkitActive(id) {

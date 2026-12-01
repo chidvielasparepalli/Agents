@@ -61,9 +61,9 @@ let servers = [];        // the last discovery, enriched by fromInit()
 let discoveredAt = 0;
 let isCodex = false;
 let discoveryError = '';
-export function setCodexServers(rows, error = '') {
+export function setCodexServers(rows, error = '', source = 'codex') {
   discoveryError = error;
-  servers = rows.map(row => ({ ...make(row.id, '', row.status), ...row, source: 'codex' }));
+  servers = rows.map(row => ({ ...make(row.id, '', row.status), ...row, source }));
   discoveredAt = Date.now();
 }
 let cfgMcp = { allow: [], deny: [], departments: {} };
@@ -72,9 +72,9 @@ let cfgBrowser = true; // V3.2 (16 Sep): Claude in Chrome for the agents
 
 export function configure(cfg) {
   cfgMcp = { allow: [], deny: [], departments: {}, ...(cfg.mcp || {}) };
-  cfgWeb = cfg.tools?.web !== false;
+  cfgWeb = !cfg.cloud && cfg.tools?.web !== false;
   isCodex = cfg.backend === 'codex';
-  cfgBrowser = !isCodex && cfg.tools?.browser !== false;
+  cfgBrowser = !cfg.cloud && !isCodex && cfg.tools?.browser !== false;
 }
 const matches = (s, x) => { const n = norm(x); return n && (norm(s.name) === n || s.id === x || s.key === n || toolId(x) === s.id); };
 const denied = s => cfgMcp.deny.some(x => matches(s, x));

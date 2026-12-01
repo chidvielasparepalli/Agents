@@ -12,7 +12,7 @@ function element(tag, text, cls) {
   if (cls) el.className = cls;
   return el;
 }
-const statusName = { connected: 'Connected', disconnected: 'Signed out', 'needs-auth': 'Sign in required', 'account-needed': 'Account required', 'needs-device': 'Pair your Mac', failed: 'Connection unavailable', denied: 'Blocked', disabled: 'Disabled', pending: 'Checking connection', unconfigured: 'Setup required' };
+const statusName = { available: 'Available', expired: 'Authorization expired', connected: 'Connected', disconnected: 'Signed out', 'needs-auth': 'Sign in required', 'account-needed': 'Account required', 'needs-device': 'Pair your Mac', failed: 'Connection unavailable', denied: 'Blocked', disabled: 'Disabled', pending: 'Checking connection', unconfigured: 'Setup required' };
 
 export function initApplicationSettings({ syncApplications, connect }) {
   const dialog = document.querySelector('#office-settings');
@@ -43,9 +43,46 @@ export function initApplicationSettings({ syncApplications, connect }) {
     dialog.scrollTop = 0;
     return version;
   }
-  function profile() {
-    page('profile', 'Profile');
-    content.append(row('Office profile', 'This device', button('Settings', settings)));
+  async function session() {
+    const response = await fetch('/api/session', { cache: 'no-store' });
+    if (!response.ok) throw new Error('The office is unavailable.');
+    return response.json();
+  }
+  function signIn() {
+    page('profile', 'Sign in to Agents Office');
+    const form = element('form');
+    const label = element('label', 'Office access password');
+    const input = element('input');
+    input.type = 'password'; input.required = true; input.autocomplete = 'current-password';
+    label.append(input);
+    const submit = element('button', 'Sign in', 'primary');
+    submit.type = 'submit';
+    form.append(label, submit);
+    content.append(form);
+    form.onsubmit = async event => {
+      event.preventDefault();
+      submit.disabled = true;
+      try {
+        const response = await fetch('/api/session', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Office-Connection': '1' },
+          body: JSON.stringify({ password: input.value }) });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Sign-in failed.');
+        location.reload();
+      } catch (error) { status.textContent = error.message; }
+      finally { submit.disabled = false; input.value = ''; }
+    };
+  }
+  async function profile() {
+    const rev = page('profile', 'Profile');
+    const info = await session();
+    if (rev !== version) return;
+    if (info.cloud && !info.authenticated) return signIn();
+    content.append(row('Office profile', info.cloud ? 'Signed in' : 'This device', button('Settings', settings)));
+    if (info.cloud) content.append(button('Sign out', async () => {
+      const response = await fetch('/api/session', { method: 'DELETE', headers: { 'X-Office-Connection': '1' } });
+      if (!response.ok) throw new Error('The office could not sign out.');
+      location.reload();
+    }));
   }
   function settings() {
     page('settings', 'Settings');
@@ -59,6 +96,9 @@ export function initApplicationSettings({ syncApplications, connect }) {
   async function applications(id) {
     const rev = page('apps', 'Applications');
     status.textContent = 'Loading applications…';
+    const info = await session();
+    if (version !== rev) return;
+    if (info.cloud && !info.authenticated) return signIn();
     await refresh();
     if (version !== rev) return;
     if (id && rows.some(app => app.id === id)) return detail(id);
@@ -87,6 +127,8 @@ export function initApplicationSettings({ syncApplications, connect }) {
     const controls = element('div', '', 'settings-actions');
     const state = app.kind === 'api' && app.status === 'connected' ? 'API configured' : statusName[app.status] || app.status;
     content.append(element('small', state), controls);
+    if (app.setup) content.append(element('p', app.setup));
+    if (app.kind === 'platform' || app.status === 'unconfigured') return;
     const blocked = !app.allowed || app.denied || app.status === 'disabled';
     const signOut = (account, remove = false) => confirmAction(remove ? 'Remove application' : 'Log out',
       remove ? `Remove ${app.name} and disconnect its accounts from this office?` : `Disconnect this ${app.name} account from the office?`,
