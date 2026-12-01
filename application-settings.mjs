@@ -25,7 +25,7 @@ async function search(query, state) {
     .filter(t => validId(t.id) && (state.removed.includes(t.id) || !(apps[t.id] || state.added[t.id]))).slice(0, 35);
 }
 
-export function applicationSettings({ catalog, refresh, disconnect, stop, reserved }) {
+export function applicationSettings({ catalog, refresh, disconnect, stop, reserved, cloud = false }) {
   let writing = false;
   const current = id => catalog().find(row => row.id === id);
   function enable(id) { change(s => { s.off = without(s.off, id); }); }
@@ -35,6 +35,7 @@ export function applicationSettings({ catalog, refresh, disconnect, stop, reserv
     let id = data.id;
     let app;
     if (data.kind === 'mcp' || data.kind === 'api') {
+      if (cloud) throw new Error('Custom endpoints must be configured by the office administrator on the hosted backend.');
       const name = cleanName(data.name);
       if (!name) throw new Error('Enter an application name (1–48 characters).');
       id = 'custom_' + name.toLowerCase().replace(/[^a-z0-9]+/g, '_').slice(0, 40);
@@ -47,7 +48,7 @@ export function applicationSettings({ catalog, refresh, disconnect, stop, reserv
       }
     } else {
       if (!validId(id)) throw new Error('Choose an application from the directory.');
-      if (!state.removed.includes(id) && !apps[id] && !state.added[id]) {
+      if (!state.removed.includes(id) && !apps[id] && !state.added[id] && !current(id)) {
         const toolkit = await (await platform()).toolkits.get(id);
         if (toolkit.slug !== id) throw new Error('Unknown toolkit.');
         app = { kind: 'toolkit', name: toolkit.name };
@@ -70,7 +71,7 @@ export function applicationSettings({ catalog, refresh, disconnect, stop, reserv
     if (action === 'install') { const added = await install(data); await refresh(); return { id: added }; }
     const row = current(id);
     if (!row || !validId(id)) throw new Error('This application is no longer installed.');
-    if ((!row.allowed || row.denied || row.status === 'disabled') && action !== 'remove') throw new Error('This app is disabled by the office configuration.');
+    if (row.kind === 'platform' || ((!row.allowed || row.denied || row.status === 'disabled') && action !== 'remove')) throw new Error('This app is disabled by the office configuration.');
     if (action === 'new-account') {
       if (row.kind !== 'toolkit') throw new Error('Use Switch account to sign in again.');
       const { accounts, active } = await accountList(id);

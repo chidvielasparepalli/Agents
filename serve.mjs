@@ -1,4 +1,7 @@
 import { planAppWork, verifyAppWork } from './app-work.mjs';
+import { cloudAccess, isCloud } from './cloud-access.mjs';
+import { cloudDirectory, createCloudApplications } from './cloud-applications.mjs';
+import { appSession } from './composio-project.mjs';
 // Agents Office — the local server (Beta).
 // Serves the office and makes it real on your own Claude login:
 //   · the command bar routes a typed task through Claude to the right agent in the department
@@ -61,8 +64,10 @@ import * as teams from './teams.mjs';
 import { normModel, modelFor, modelArgs, modelId, modelName, MODEL_KEYS, DEFAULT_MODEL, normEffort, effortFor, effortName, EFFORT_KEYS } from './src/models.js';
 import { parseWhen, describe, valid as validWhen, untilText } from './src/when.js';
 
-const cfg = loadConfig();
-const codex = cfg.backend === 'codex' ? (await import('./codex-office.mjs')).createOfficeCodex(cfg) : null;
+const cfg = { ...loadConfig(), cloud: isCloud };
+const access = cloudAccess({ password: process.env.AO_CLOUD_PASSWORD, frontendOrigin: process.env.AO_FRONTEND_ORIGIN });
+const cloudApps = isCloud ? createCloudApplications() : null;
+const codex = !isCloud && cfg.backend === 'codex' ? (await import('./codex-office.mjs')).createOfficeCodex(cfg) : null;
 const HTML = path.join(ROOT, 'dist', 'command-centre-v2.html'); // built by build.mjs; shipped so npm start works without a build
 const DATA = path.join(ROOT, 'data');
 const FILE = path.join(DATA, 'tasks.json');
@@ -92,8 +97,8 @@ const refreshSkills = () => { reloadRoster(); const s = loadSkills(BRAIN, AGENTS
 const leadOf = dept => AGENTS.find(a => a.department === dept && a.lead) || AGENTS.find(a => a.department === dept);
 const setupMap = () => Object.fromEntries(DEPT_KEYS.map(k => [k, onboard.isSetUp(AGENTS, skills, k)]));
 
-let backend = codex ? 'codex-sdk' : 'claude-cli', sdk = null;
-if (!codex && process.env.ANTHROPIC_API_KEY) {
+let backend = isCloud ? 'cloud' : codex ? 'codex-sdk' : 'claude-cli', sdk = null;
+if (!isCloud && !codex && process.env.ANTHROPIC_API_KEY) {
   try {
     const { default: Anthropic } = await import('@anthropic-ai/sdk');
     sdk = new Anthropic(); backend = 'anthropic-sdk';
@@ -108,7 +113,7 @@ const nid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 
 const USTATE = usage.loadState(DATA);
 let usageCache = { at: 0, value: null, stale: true };
 async function getUsage(force) {
-  if (codex) return { ...usage.fallback(USTATE), backend };
+  if (isCloud || codex) return { ...usage.fallback(USTATE), backend };
   if (!force && !usageCache.stale && usageCache.value && Date.now() - usageCache.at < 60000) return usageCache.value;
   const u = await usage.fetchUsage();
   const v = u.ok ? { ...u, office: usage.fallback(USTATE).window } : { ...usage.fallback(USTATE), reason: u.reason };
@@ -130,6 +135,7 @@ function ranOn(mu, want) {
   return keys.find(k => k.includes(fam)) || keys.filter(k => !/haiku/.test(k)).sort((a, b) => (mu[b].outputTokens || 0) - (mu[a].outputTokens || 0))[0] || keys[0];
 }
 async function askX(system, user, { maxTokens = 4000, tools = true, timeout = RUN_TIMEOUT, model = cfg.model, effort = null, outputSchema, appSteps, readOnly } = {}) {
+  if (isCloud) throw new Error('Connect an AI provider in Settings to run office tasks.');
   if (codex) {
     await discovering;
     const result = await codex.ask(system, user, { tools, timeout, effort, outputSchema, appSteps, readOnly });
@@ -595,7 +601,20 @@ async function routinesChat(a, text) {
 
 /* ---------- http ---------- */
 const json = (res, code, body) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
-const body = req => new Promise((resolve, reject) => { let s = ''; req.on('data', d => { s += d; }); req.on('end', () => { try { resolve(s ? JSON.parse(s) : {}); } catch (e) { reject(e); } }); });
+const body = async (req, limit = 131072) => {
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > limit) {
+      req.resume();
+      throw new Error('The request is too large.');
+    }
+    chunks.push(chunk);
+  }
+  try { return size ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}; }
+  catch { throw new Error('Expected a JSON request.'); }
+};
 async function devicePairing(req) {
   let size = 0;
   const chunks = [];
@@ -615,6 +634,10 @@ let catalogRequest;
 async function discoverConnectors(fresh = false) {
   if (fresh && catalogRequest) await catalogRequest;
   if (!catalogRequest) catalogRequest = (async () => {
+    if (cloudApps) {
+      mcp.setCodexServers(await cloudApps.discover(), '', 'cloud');
+      return mcp.list();
+    }
     if (!codex) return mcp.discover();
     try { mcp.setCodexServers(await codex.refresh()); }
     catch { console.warn('Codex tool catalog unavailable'); mcp.setCodexServers([], 'Could not read the Codex tool catalog'); }
@@ -625,7 +648,7 @@ async function discoverConnectors(fresh = false) {
 function currentCatalog(background = false) {
   const last = mcp.summary().discoveredAt;
   if (!last) return discovering;
-  if (codex && Date.now() - last > 60000) {
+  if ((codex || isCloud) && Date.now() - last > 60000) {
     const checking = discoverConnectors();
     if (!background) return checking;
   }
@@ -635,41 +658,51 @@ const appConnections = createAppConnections({
   lookup: id => mcp.summary().servers.find(s => s.id === id),
   refresh: force => force ? discoverConnectors(true) : currentCatalog(true),
   authorize: (id, onAuthorize, signal) => codex.authorize(id, onAuthorize, signal),
-  accountLink: (id, signal) => codex.accountLink(id, signal),
+  accountLink: async (id, signal) => cloudApps ? (await (await appSession(id)).authorize(id, {}, { signal })).redirectUrl : codex.accountLink(id, signal),
 });
 const manageApplications = applicationSettings({
   catalog: () => mcp.summary().servers, refresh: () => discoverConnectors(true),
-  stop: id => appConnections.stopApp(id), disconnect: id => codex.disconnect(id), reserved: () => codex.reserved()
+  stop: id => appConnections.stopApp(id), disconnect: id => codex?.disconnect(id), reserved: () => codex?.reserved() || new Set(), cloud: isCloud
 });
 const discovering = discoverConnectors().then(list => {
   console.log(`  connectors: ${list.filter(s => s.status === 'connected').length} connected of ${list.length}`);
   return list;
+}).catch(() => {
+  if (isCloud) mcp.setCodexServers(cloudDirectory(), 'The app catalog could not be refreshed.', 'cloud');
+  return mcp.list();
 });
 const agentsOut = () => { const setup = setupMap(); return AGENTS.map(a => ({ id: a.id, name: a.name, role: a.role, does: a.does, tools: a.tools, brief: a.brief || '', model: a.model || '', effort: a.effort || '', skills: skills.names(a), lessons: learn.count(BRAIN, a.id), department: a.department, lead: a.lead,
   interviewer: leadOf(a.department).id === a.id, setUp: setup[a.department] })); };
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   const host = req.headers.host;
-  if (process.env.AO_CLOUD === '1') {
-    if (url.pathname === '/healthz' && req.method === 'GET') return json(res, 200, { ok: true });
-    const origin = req.headers.origin;
-    if (origin && origin !== process.env.AO_FRONTEND_ORIGIN) return json(res, 403, { error: 'Origin not allowed' });
-    const password = process.env.AO_CLOUD_PASSWORD;
-    if (!password) return json(res, 503, { error: 'Cloud access is not configured' });
-    const expected = 'Basic ' + Buffer.from('office:' + password).toString('base64');
-    if (req.headers.authorization !== expected) {
-      res.setHeader('WWW-Authenticate', 'Basic realm="Agents Office"');
-      return json(res, 401, { error: 'Authentication required' });
-    }
-  } else {
-  if (![ `localhost:${cfg.port}`, `127.0.0.1:${cfg.port}` ].includes(host) ||
-      (req.headers.origin && req.headers.origin !== 'http://' + host)) return json(res, 403, { error: 'Use the local office URL' });
-  }
   try {
+    if (isCloud) {
+      if (url.pathname === '/healthz' && req.method === 'GET') return json(res, 200, { ok: true });
+      res.setHeader('Cache-Control', 'private, no-store');
+      if (!access.allowsOrigin(req, res)) return json(res, 403, { error: 'Origin not allowed.' });
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204, { 'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+          'Access-Control-Allow-Headers': 'Content-Type, X-Office-Connection, Authorization' });
+        return res.end();
+      }
+      if (url.pathname === '/api/session') return await access.session(req, res, json, body);
+      if (!access.authenticated(req)) {
+        if (req.method === 'GET' && url.pathname === '/api/mcp') {
+          const servers = cloudDirectory().map(row => ({ ...row, allowed: row.status !== 'disabled', signedOut: true }));
+          return json(res, 200, { servers, tools: false, web: false });
+        }
+        return json(res, 401, { error: 'Sign in to the office.' });
+      }
+    } else {
+      if (![ `localhost:${cfg.port}`, `127.0.0.1:${cfg.port}` ].includes(host) ||
+          (req.headers.origin && req.headers.origin !== 'http://' + host)) return json(res, 403, { error: 'Use the local office URL' });
+      if (url.pathname === '/api/session' && req.method === 'GET') return json(res, 200, { cloud: false, authenticated: true, configured: true });
+    }
     if (url.pathname === '/api/applications' || url.pathname.startsWith('/api/applications/')) {
       res.setHeader('Cache-Control', 'no-store');
       if (req.headers['x-office-connection'] !== '1') return json(res, 403, { error: 'Use Applications in the office.' });
-      if (!codex) return json(res, 409, { error: 'Application management requires the Codex backend.' });
+      if (!codex && !isCloud) return json(res, 409, { error: 'Application management requires the Codex backend.' });
       if (!['GET','POST'].includes(req.method)) return json(res, 405, { error: 'Method unavailable.' });
       await currentCatalog(false);
       if (req.method === 'POST' && req.headers['content-type']?.split(';')[0] !== 'application/json') return json(res, 415, { error: 'Expected JSON.' });
@@ -692,6 +725,7 @@ const server = http.createServer(async (req, res) => {
       if (req.headers['x-office-connection'] !== '1') return json(res, 403, { error: 'Open this app from the office' });
       await discovering;
       if (devicePair) {
+        if (isCloud) return json(res, 403, { error: 'Device pairing is available in the local office.' });
         const app = mcp.summary().servers.find(s => s.id === 'imessage');
         if (!app?.allowed || app.denied || app.status === 'disabled' || app.login !== 'device') return json(res, 403, { error: 'Device pairing is unavailable in this office.' });
         if (app.status === 'connected') return json(res, 200, { state: 'connected', server: app });
@@ -712,15 +746,15 @@ const server = http.createServer(async (req, res) => {
       const page = fs.readFileSync(HTML, 'utf8');
       return res.end(url.pathname === '/dark' ? page.replace('<body>', '<body class="dark">') : page); // /dark: the same file, opened in dark mode
     }
-    if (url.pathname === '/api/health') return json(res, 200, { ok: true, version, backend, model: cfg.model, modelName: modelName(cfg.model), models: codex ? ['codex'] : MODEL_KEYS, effort: cfg.effort || '', efforts: EFFORT_KEYS, name: cfg.name, brain: BRAIN, notes: graph.notes, depts: DEPT_KEYS,
-      agents: agentsOut(), setup: setupMap(), routines: (l => ({ count: l.length, paused: l.filter(r => r.paused).length, depts: routines.ALLOWED }))(loadRoutines()), roster: { customised: roster.customised, briefed: roster.briefed, files: roster.files, problems: roster.problems }, skills: (({ count, shipped, brain, problems }) => ({ count, shipped, brain, problems }))(skills.summary()), tools: backend !== 'anthropic-sdk', mcp: mcp.summary(), teams: TEAMS, browser: mcp.summary().browser });
+    if (url.pathname === '/api/health') return json(res, 200, { ok: true, version, backend, model: cfg.model, modelName: modelName(cfg.model), models: isCloud ? [] : codex ? ['codex'] : MODEL_KEYS, effort: cfg.effort || '', efforts: EFFORT_KEYS, name: cfg.name, brain: BRAIN, notes: graph.notes, depts: DEPT_KEYS,
+      agents: agentsOut(), setup: setupMap(), routines: (l => ({ count: l.length, paused: l.filter(r => r.paused).length, depts: routines.ALLOWED }))(loadRoutines()), roster: { customised: roster.customised, briefed: roster.briefed, files: roster.files, problems: roster.problems }, skills: (({ count, shipped, brain, problems }) => ({ count, shipped, brain, problems }))(skills.summary()), tools: isCloud ? mcp.usable().length > 0 : backend !== 'anthropic-sdk', mcp: mcp.summary(), teams: TEAMS, browser: mcp.summary().browser });
     if (url.pathname === '/api/agents') return json(res, 200, { agents: agentsOut(), problems: roster.problems, files: roster.files });
     if (url.pathname === '/api/skills') return json(res, 200, refreshSkills().summary()); // reloads from disk: edit a skill, hit this, see it
     if (url.pathname === '/api/lessons') return json(res, 200, { dir: learn.dir(BRAIN), agents: AGENTS.map(a => ({ id: a.id, name: a.name, ...learn.read(BRAIN, a.id) })).filter(x => x.rules.length || x.oneOffs.length) });
     if (url.pathname === '/api/mcp') {
       if (url.searchParams.get('refresh') === '1') await discoverConnectors(true);
       else await currentCatalog(url.searchParams.get('wait') !== '1');
-      return json(res, 200, { ...mcp.summary(), refreshing: !!catalogRequest, tools: backend !== 'anthropic-sdk' });
+      return json(res, 200, { ...mcp.summary(), refreshing: !!catalogRequest, tools: isCloud ? mcp.usable().length > 0 : backend !== 'anthropic-sdk' });
     }
     if (url.pathname === '/api/brain') return json(res, 200, graph);
     if (url.pathname === '/api/usage') return json(res, 200, await getUsage(url.searchParams.get('refresh') === '1')); // V3.6: the plan's gauge (never a 500: unavailable is an answer)
@@ -826,12 +860,17 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ...r, interview: false });
     }
     json(res, 404, { error: 'not found' });
-  } catch (e) { console.error(e); json(res, 500, { error: e.message }); }
+  } catch (e) {
+    if (isCloud) console.warn('Office request failed:', req.method, e.name);
+    else console.error(e);
+    const inputError = ['Expected a JSON request.', 'The request is too large.'].includes(e.message);
+    json(res, inputError ? 400 : 500, { error: e.message });
+  }
 });
-server.listen(cfg.port, process.env.AO_CLOUD === '1' ? '0.0.0.0' : '127.0.0.1', () => {
-  console.log(`Agents Office ${version} → http://localhost:${cfg.port}`);
+server.listen(cfg.port, isCloud ? '0.0.0.0' : '127.0.0.1', () => {
+  console.log(`Agents Office ${version} listening on ${isCloud ? '0.0.0.0' : '127.0.0.1'}:${cfg.port}`);
   console.log(`  business: ${cfg.name}   brain: ${BRAIN} (${graph.notes} notes, ${graph.links.length} links)   backend: ${backend} · ${modelName(cfg.model)}${cfg.effort ? ' · effort ' + cfg.effort : ''} by default`);
-  if (!codex) getUsage(true).then(u => console.log(u.source === 'claude' ? `  usage: session ${u.session?.percent ?? '—'}% · week ${u.week?.percent ?? '—'}% (your Claude plan, as Claude Code shows it)` : `  usage: Claude's gauge unavailable (${u.reason}) — showing the office's own count`)).catch(() => {});
+  if (!isCloud && !codex) getUsage(true).then(u => console.log(u.source === 'claude' ? `  usage: session ${u.session?.percent ?? '—'}% · week ${u.week?.percent ?? '—'}% (your Claude plan, as Claude Code shows it)` : `  usage: Claude's gauge unavailable (${u.reason}) — showing the office's own count`)).catch(() => {});
   console.log(`  tasks: ${FILE}   notes the agents write: ${NOTES_DIR}`);
   const rl = loadRoutines(); const nx = rl.filter(r => !r.paused && r.nextAt).sort((a, b) => a.nextAt - b.nextAt)[0];
   console.log(`  routines: ${rl.length} loaded${rl.some(r => r.paused) ? ' (' + rl.filter(r => r.paused).length + ' paused)' : ''}${nx ? ' · next ' + untilText(nx.nextAt) + ' ' + nx.title.toUpperCase() + ' (' + nx.agent + ')' : ''} · ${rlist.path}`);

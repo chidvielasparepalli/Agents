@@ -405,14 +405,17 @@ export function initTasks(ctx) {
   async function connect() {
     if (!location.protocol.startsWith('http')) return;
     try {
-      const h = await (await fetch(API + '/health')).json();
+      const response = await fetch(API + '/health');
+      if (response.status === 401) { say('Open Profile to sign in to the office.', 'err'); return; }
+      if (!response.ok) throw new Error('Office health check failed.');
+      const h = await response.json();
       if (!h.ok) return;
 
       const keys = (h.models || MODEL_KEYS).filter(k => MODELS[k]);
       P_.model.replaceChildren(...keys.map(k => new Option(modelName(k).toUpperCase(), k)));
       setOfficeModel(h.model); setOfficeEffort(h.effort);
       const mode = panel.querySelector('.tp-mode');
-      if (mode) { mode.hidden = false; mode.textContent = 'LIVE · ' + (h.backend === 'codex-sdk' ? 'CODEX' : h.backend === 'anthropic-sdk' ? 'CLAUDE API' : 'CLAUDE'); mode.classList.add('live'); mode.title = `${h.name} · ${h.backend} · ${modelName(h.model)} by default · brain: ${h.brain}`; }
+      if (mode) { mode.hidden = false; mode.textContent = 'LIVE · ' + (h.backend === 'cloud' ? 'CLOUD' : h.backend === 'codex-sdk' ? 'CODEX' : h.backend === 'anthropic-sdk' ? 'CLAUDE API' : 'CLAUDE'); mode.classList.add('live'); mode.title = `${h.name} · ${h.backend} · ${modelName(h.model)} by default · brain: ${h.brain}`; }
       if (brain) { try { brain.setGraph(await (await fetch(API + '/brain')).json()); } catch {} }
       const list = await (await fetch(API + '/tasks')).json();
       for (const st of list) {

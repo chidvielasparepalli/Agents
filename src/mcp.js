@@ -241,7 +241,7 @@ export function initMcp({ scene, hud, LAYOUT, DEPTS, FR, R, connectors = null })
       button.addEventListener('click', () => {
         if (!LIVE) window.open(`http://127.0.0.1:${topconn.dataset.officePort}/#connect=${encodeURIComponent(k)}`, '_blank', 'noopener,noreferrer');
         else if (STATUS[k] === 'connected') appGlow(button);
-        else if (STATUS[k] === 'disconnected' || serverByKey.get(k)?.login === 'token') settingsPanel.openApplications(serverByKey.get(k).id);
+        else if (['available', 'disconnected', 'expired', 'unconfigured', 'disabled'].includes(STATUS[k]) || serverByKey.get(k)?.signedOut || serverByKey.get(k)?.kind === 'platform' || serverByKey.get(k)?.login === 'token') settingsPanel.openApplications(serverByKey.get(k).id);
         else controls.open(serverByKey.get(k), button);
       });
       button.appendChild(img);
@@ -249,12 +249,12 @@ export function initMcp({ scene, hud, LAYOUT, DEPTS, FR, R, connectors = null })
       topImgs[k] = img;
   }
   if (topconn) {
-    topconn.innerHTML = '<span class="tc-lab"><span class="dot"></span>CONNECTED TO</span>';
+    topconn.innerHTML = '<span class="tc-lab"><span class="dot"></span>APPLICATIONS</span>';
     uniqKeys.forEach(appendButton);
     if (LIVE && !uniqKeys.length) { // honest empty state — nothing is wired until the user connects something
       const none = document.createElement('span');
       none.className = 'tc-none';
-      none.textContent = 'No apps available';
+      none.textContent = connectors.unavailable ? 'App catalog unavailable' : 'No apps installed';
       topconn.appendChild(none);
     }
   }
