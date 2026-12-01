@@ -17,6 +17,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, nextRun, valid } from './src/when.js';
+import { OFFICE_MANAGER } from './src/routing.js';
+import { validateDispatch } from './manager.mjs';
 
 export const ALLOWED = ['emails', 'fin', 'sales'];
 export const NAMES = { emails: 'Emails', fin: 'Accounting', sales: 'Sales', marketing: 'Marketing', ops: 'Operations', delivery: 'Delivery' };
@@ -52,7 +54,17 @@ export function validate(r, agents, existing = []) {
   out.needsOk = r.needsOk !== false;
   out.paused = r.paused === true;
   if (Array.isArray(r.plan)) out.plan = r.plan.slice(0, 4).map(String);
-  if (r.team === true) { // V3.2 (16 Sep): a team routine — the department lead splits it across the desks, so the lead owns it
+  if (r.assignedBy === OFFICE_MANAGER.id) {
+    out.assignedBy = OFFICE_MANAGER.id;
+    if (r.pieces?.length) {
+      try {
+        const { pieces } = validateDispatch(r, { seats: agents, max: 6 });
+        const unsupported = pieces.find(p => !ALLOWED.includes(p.dept));
+        if (unsupported) problems.push(`${out.id}: ${refusal(unsupported.dept)}`);
+        else { out.pieces = pieces; out.combine = r.combine === 'sections' ? 'sections' : 'synthesis'; }
+      } catch (e) { problems.push(`${out.id}: ${e.message}`); }
+    }
+  } else if (r.team === true) {
     out.team = true; const lead = agents.find(x => x.department === out.dept && x.lead);
     if (lead && a && !a.lead) out.agent = lead.id; // moved to the lead quietly: a problem would drop the routine
   }
@@ -78,7 +90,9 @@ export function load(brainPath, agents) {
 export function save(brainPath, routines) {
   const p = file(brainPath);
   fs.mkdirSync(path.dirname(p), { recursive: true });
-  const clean = routines.map(r => ({ id: r.id, dept: r.dept, agent: r.agent, title: r.title, text: r.text, when: r.when, needsOk: r.needsOk, paused: r.paused, ...(r.model ? { model: r.model } : {}), ...(r.effort ? { effort: r.effort } : {}), ...(r.plan ? { plan: r.plan } : {}) }));
+  const clean = routines.map(r => ({ id: r.id, dept: r.dept, agent: r.agent, title: r.title, text: r.text, when: r.when, needsOk: r.needsOk, paused: r.paused,
+    team: r.team || undefined, assignedBy: r.assignedBy, combine: r.combine, pieces: r.pieces?.map(({ agent, title, text, after }) => ({ agent, title, text, after })),
+    model: r.model || undefined, effort: r.effort || undefined, plan: r.plan }));
   fs.writeFileSync(p, JSON.stringify({ routines: clean }, null, 2) + '\n');
   return p;
 }

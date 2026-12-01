@@ -1,3 +1,4 @@
+import { planAppWork, verifyAppWork } from './app-work.mjs';
 // Agents Office — the local server (Beta).
 // Serves the office and makes it real on your own Claude login:
 //   · the command bar routes a typed task through Claude to the right agent in the department
@@ -42,7 +43,14 @@ import { spawn } from 'node:child_process';
 import { loadConfig, ROOT } from './config.mjs';
 import { layoutGraph, readVault, readOfficeNotes } from './graph-build.mjs';
 import { DEPTS, DEPT_KEYS } from './src/data.js';
+import { OFFICE_MANAGER } from './src/routing.js';
+import { assembleSections, planRequest } from './manager.mjs';
 import * as mcp from './mcp.mjs';
+import { createAppConnections } from './app-connections.mjs';
+import { directMailRecipient, quotedMail, mailSchema, deliverMail } from './gmail-delivery.mjs';
+import { applicationSettings } from './application-settings.mjs';
+import { projectGmail } from './composio-project.mjs';
+import { pairMac } from './bluebubbles.mjs';
 import { loadRoster } from './roster.mjs';
 import { loadSkills } from './skills.mjs';
 import * as learn from './learn.mjs';
@@ -54,6 +62,7 @@ import { normModel, modelFor, modelArgs, modelId, modelName, MODEL_KEYS, DEFAULT
 import { parseWhen, describe, valid as validWhen, untilText } from './src/when.js';
 
 const cfg = loadConfig();
+const codex = cfg.backend === 'codex' ? (await import('./codex-office.mjs')).createOfficeCodex(cfg) : null;
 const HTML = path.join(ROOT, 'dist', 'command-centre-v2.html'); // built by build.mjs; shipped so npm start works without a build
 const DATA = path.join(ROOT, 'data');
 const FILE = path.join(DATA, 'tasks.json');
@@ -62,7 +71,8 @@ const NOTES_DIR = path.join(BRAIN, 'Agents Office');
 const CLI_CWD = path.join(os.tmpdir(), 'agents-office-cli'); // an empty cwd: no CLAUDE.md, no repo context
 const version = (() => { try { return JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version; } catch { return '?'; } })();
 const RUN_TIMEOUT = Math.max(60, +cfg.timeout || 300) * 1000; // agents with tools take longer than a plain draft
-{ const m = normModel(cfg.model); if (cfg.model && !m) console.warn(`config: model must be sonnet, opus or fable (got "${cfg.model}") — using ${DEFAULT_MODEL}`); cfg.model = m || DEFAULT_MODEL; } // V3.6: three models, by name
+if (codex) cfg.model = 'codex';
+else { const m = normModel(cfg.model); if (cfg.model && !m) console.warn(`config: model must be sonnet, opus or fable (got "${cfg.model}") — using ${DEFAULT_MODEL}`); cfg.model = m || DEFAULT_MODEL; } // V3.6: three models, by name
 { const e = normEffort(cfg.effort); if (cfg.effort && !e) console.warn(`config: effort must be low, medium, high, xhigh or max (got "${cfg.effort}") — using the model's own`); cfg.effort = e || ''; } // V3.6.1: the office's effort, empty = the model's own
 mcp.configure(cfg);
 const TEAMS = teams.settings(cfg); // V3.2 (16 Sep): { enabled, max }
@@ -82,8 +92,8 @@ const refreshSkills = () => { reloadRoster(); const s = loadSkills(BRAIN, AGENTS
 const leadOf = dept => AGENTS.find(a => a.department === dept && a.lead) || AGENTS.find(a => a.department === dept);
 const setupMap = () => Object.fromEntries(DEPT_KEYS.map(k => [k, onboard.isSetUp(AGENTS, skills, k)]));
 
-let backend = 'claude-cli', sdk = null;
-if (process.env.ANTHROPIC_API_KEY) {
+let backend = codex ? 'codex-sdk' : 'claude-cli', sdk = null;
+if (!codex && process.env.ANTHROPIC_API_KEY) {
   try {
     const { default: Anthropic } = await import('@anthropic-ai/sdk');
     sdk = new Anthropic(); backend = 'anthropic-sdk';
@@ -98,6 +108,7 @@ const nid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 
 const USTATE = usage.loadState(DATA);
 let usageCache = { at: 0, value: null, stale: true };
 async function getUsage(force) {
+  if (codex) return { ...usage.fallback(USTATE), backend };
   if (!force && !usageCache.stale && usageCache.value && Date.now() - usageCache.at < 60000) return usageCache.value;
   const u = await usage.fetchUsage();
   const v = u.ok ? { ...u, office: usage.fallback(USTATE).window } : { ...usage.fallback(USTATE), reason: u.reason };
@@ -118,7 +129,13 @@ function ranOn(mu, want) {
   const fam = normModel(want) || cfg.model;
   return keys.find(k => k.includes(fam)) || keys.filter(k => !/haiku/.test(k)).sort((a, b) => (mu[b].outputTokens || 0) - (mu[a].outputTokens || 0))[0] || keys[0];
 }
-async function askX(system, user, { maxTokens = 4000, tools = true, timeout = RUN_TIMEOUT, model = cfg.model, effort = null } = {}) { // model: sonnet · opus · fable · effort: low…max or null = the model's own (src/models.js)
+async function askX(system, user, { maxTokens = 4000, tools = true, timeout = RUN_TIMEOUT, model = cfg.model, effort = null, outputSchema, appSteps, readOnly } = {}) {
+  if (codex) {
+    await discovering;
+    const result = await codex.ask(system, user, { tools, timeout, effort, outputSchema, appSteps, readOnly });
+    bumpUsage(result.usage);
+    return result;
+  }
   if (sdk) {
     const res = await sdk.messages.create({ model: modelId(model), max_tokens: maxTokens, system, messages: [{ role: 'user', content: user }] });
     if (res.stop_reason === 'refusal') throw new Error('Claude declined this request');
@@ -157,10 +174,6 @@ async function askX(system, user, { maxTokens = 4000, tools = true, timeout = RU
   });
 }
 const ask = async (system, user, opts) => (await askX(system, user, { tools: false, ...opts })).text;
-function parseJSON(text) {
-  const s = text.replace(/```json|```/g, ''); const a = s.indexOf('{'), b = s.lastIndexOf('}');
-  return JSON.parse(s.slice(a, b + 1));
-}
 
 /* ---------- the brain: graph + context ---------- */
 let graph = { notes: 0, nodes: [], links: [], floor: [] };
@@ -200,25 +213,25 @@ function contextText(index, names) {
   return names.map(n => `--- ${n}.md ---\n${(index.get(n) || '').slice(0, 1800)}`).join('\n\n');
 }
 
-/* ---------- the roster, as Claude sees it ---------- */
+/* ---------- the roster and task routing ---------- */
 const persona = a => `${a.name}${a.lead ? ' (lead)' : ''} · ${a.role} · ${a.does}`;
-function rosterText(dept) { return AGENTS.filter(a => a.department === dept).map(a => { const sk = skills.names(a); return `- ${a.id} · ${persona(a)}${sk.length ? ' · skills: ' + sk.join(', ') : ''}`; }).join('\n'); }
 // what an agent is told about itself: the job, the owner's standing instructions, the skills it follows
 function agentBrief(a) {
   const lessons = learn.promptText(BRAIN, a);
   return (a.brief ? `\nSTANDING INSTRUCTIONS FROM THE OWNER\n${a.brief}\n` : '') + (skills.promptText(a) ? `\n${skills.promptText(a)}\n` : '') + (lessons ? `\n${lessons}\n` : '');
 }
 const toolKeys = names => [...new Set(names.map(n => /^mcp__/.test(n) ? mcp.keyOf(n) : n === 'WebSearch' || n === 'WebFetch' ? 'web' : null).filter(Boolean))];
-async function route(dept, text) {
-  const d = DEPTS[dept]; refreshSkills();
-  const system = `You are the router for ${cfg.name}, a business whose departments are run by AI agents. ` +
-    'Pick the single best agent for the owner\'s request — an agent whose skills match the request is the right one — and return ONLY a JSON object — no prose, no code fences.';
-  const user = `Department: ${d.name}\nAgents (id · name · role · what they do):\n${rosterText(dept)}\n\nOwner's request: "${text}"\n\n` +
-    'Return: {"agent":"<id from the list>","title":"<clean imperative task title, max 70 characters>","plan":["<step>","<step>","<step>"],"eta_minutes":<integer>,"why":"<one short sentence>","needs_ok":<true if doing this involves sending, posting, paying, deleting or changing anything outside this machine; false if it only reads and reports>}';
-  const j = parseJSON(await ask(system, user, { maxTokens: 800, timeout: 150000, model: 'sonnet' })); // routing is a one-line JSON job: always Sonnet
-  const valid = AGENTS.find(a => a.id === j.agent && a.department === dept);
-  const agent = valid ? valid.id : (AGENTS.find(a => a.department === dept && a.lead) || AGENTS.find(a => a.department === dept)).id;
-  return { agent, title: String(j.title || text).slice(0, 90), plan: Array.isArray(j.plan) ? j.plan.slice(0, 4).map(String) : [],
+async function route(text, department, { max = 1, teamRequested = false } = {}) {
+  refreshSkills();
+  await discovering;
+  const candidates = department ? AGENTS.filter(a => a.department === department) : AGENTS;
+  const seats = candidates.map(a => {
+    const sk = skills.names(a);
+    return `- ${a.id} | ${DEPTS[a.department].name} | ${persona(a)} | tools: ${a.tools.join(', ')} | skills: ${sk.join(', ')}`;
+  }).join('\n');
+  const connected = mcp.usable().map(s => s.name).join(', ') || 'none';
+  const j = await planRequest({ business: cfg.name, text, seats: candidates, rosterText: `${seats}\n\nCurrently connected apps: ${connected}`, max, teamRequested, ask, effort: codex ? 'low' : null });
+  return { dept: j.dept, agent: j.agent, pieces: j.pieces, combine: j.combine, routedByRoster: j.routedByRoster, title: String(j.title || text).slice(0, 90), plan: Array.isArray(j.plan) ? j.plan.slice(0, 4).map(String) : [],
     eta: Number.isFinite(j.eta_minutes) ? j.eta_minutes : 30, why: String(j.why || ''), needsOk: typeof j.needs_ok === 'boolean' ? j.needs_ok : routines.guessNeedsOk(text) };
 }
 // the system prompt every agent run starts from: who it is, its brief, skills and lessons, its tools, the company, the notes for this task
@@ -233,15 +246,42 @@ function agentSystem(a, index, read, { extra = '', words = 260 } = {}) {
 const modeLineFor = (mode, task) => mode === 'draft' ? '\nPrepare everything, but send, post, pay or change NOTHING outside this machine: the owner reads this first and approves it. End with one line saying exactly what will go out when approved (or that nothing needs to).'
   : mode === 'approve' ? `\nThe owner has APPROVED the draft below. Carry out the outbound step now, exactly as drafted, with your tools (send, post, update). If a tool you need is not connected, say so and show what you would have sent. Then report in one short section: what went out, to whom, and anything that did not.\nApproved draft:\n${task.draft || task.result}` : '';
 const pickFor = (task, a) => { // model + effort: four places, one precedence (task > routine > agent > office)
-  const pick = modelFor({ task: task.model, routine: task.routineModel, agent: a.model, office: cfg.model });
+  const pick = codex ? { model: 'codex', from: 'office' } : modelFor({ task: task.model, routine: task.routineModel, agent: a.model, office: cfg.model });
   const eff = effortFor({ task: task.effort, routine: task.routineEffort, agent: a.effort, office: cfg.effort, model: pick.model });
   return { pick, eff };
 };
 // persist a task mid-run (a team's pieces move while the run is still going; the page polls /api/tasks)
 function persist(task) { const l = load(); const i = l.findIndex(t => t.id === task.id); if (i >= 0) { l[i] = task; save(l); } }
+async function workInApps(task, assignment, system, user, options, mode, feedback) {
+  await currentCatalog(false);
+  const readOnly = mode === 'draft' || mode === 'routine';
+  const request = feedback ? task.text + '\nOwner correction: ' + feedback : task.text;
+  const steps = await planAppWork(ask, mcp.summary().servers, request, assignment, readOnly);
+  if (steps.length && !codex) throw new Error('Select the Codex backend for verified connected-app execution.');
+  if (!codex) return askX(system, user, options);
+  const instructions = steps.length ? '\nExecute the owner’s requested operations using these connected tools. Inspect each result. Finish any required saving step and return the actual editable link or provider receipt. If an operation fails, identify it clearly. Use only the owner’s account and request.\n' + JSON.stringify(steps) : '';
+  const continuation = task.appProgress?.length ? '\nPrevious provider operations on this task. Resume any pending job using its ID and check for existing resources before a write.\n' + JSON.stringify(task.appProgress) : '';
+  const outcome = await askX(system + instructions, user + continuation, { ...options, appSteps: steps, readOnly });
+  if (outcome.evidence?.length) {
+    const refs = outcome.evidence.map(({ app, tool, result }) => {
+      const identifiers = [...new Set(result.match(/\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b|https:\/\/www\.canva\.com\/design\/[A-Za-z0-9_/-]+/gi) || [])].slice(0, 6);
+      return { app, tool, identifiers };
+    });
+    task.appProgress = [...(task.appProgress || []), ...refs].slice(-60);
+    persist(task);
+  }
+  try {
+    await verifyAppWork(ask, steps, outcome.evidence || [], outcome.text, assignment ? { request, assignment } : request, readOnly);
+  } catch (error) {
+    outcome.issue = error.message;
+    outcome.text = 'Incomplete. ' + error.message + '\n\nAgent report\n' + outcome.text;
+  }
+  return outcome;
+}
 async function run(task, feedback, mode) { // mode: undefined (a task from the bar) · 'routine' (read-only routine) · 'draft' (routine that waits for the OK) · 'approve' (the owner ticked it)
-  if (task.team && TEAMS.enabled) { // V3.2 (16 Sep): a team task — the lead plans, the desks work at once, the lead writes the final
+  if (task.team && (TEAMS.enabled || task.team.lead === OFFICE_MANAGER.id)) {
     if (mode === 'approve') return runTeamLead(task, feedback, mode); // the outbound step after the OK is the lead's alone
+    if (feedback && task.team.pieces?.some(piece => piece.error)) return runTeam(task, mode, feedback);
     if (feedback && task.team.pieces?.length) return runTeamLead(task, feedback, mode); // "revise: …" reworks the final from the same pieces
     return runTeam(task, mode);
   }
@@ -256,45 +296,55 @@ async function run(task, feedback, mode) { // mode: undefined (a task from the b
   const user = `Task: ${task.title}\nOwner's request: ${task.text}` + (task.plan?.length ? `\nAgreed plan: ${task.plan.join(' → ')}` : '') + routineLine + modeLine +
     (feedback && mode !== 'approve' ? `\n\nThe owner reviewed your previous version and asked for changes: "${feedback}"\nPrevious version:\n${task.result}` : '');
   const { pick, eff } = pickFor(task, a);
-  const { text, tools, modelId: ran } = await askX(system, user, { model: pick.model, effort: eff.effort });
+  const { text, tools, modelId: ran, issue } = await workInApps(task, null, system, user, { model: pick.model, effort: eff.effort }, mode, feedback);
   if (!text) throw new Error('Claude returned nothing');
-  return { result: text, read, tools: toolKeys(tools), used: mcp.namesOf(tools), skills: skills.names(a), modelUsed: pick.model, modelFrom: pick.from, modelId: ran, effortUsed: eff.effort || '', effortFrom: eff.from };
+  const incompleteMail = directMailRecipient(task.text) && !tools.some(t => /__gmail__(?:send_message|email_send_draft)$/.test(t)) &&
+    /unsent|not sent|could(?:n’t|n't| not) send|cannot (?:send|approve)|requires approval|blocked draft|ready for approval/i.test(text);
+  return { result: text, error: !!issue || !!incompleteMail, read, tools: toolKeys(tools), used: mcp.namesOf(tools), skills: skills.names(a), modelUsed: pick.model, modelFrom: pick.from, modelId: ran, effortUsed: eff.effort || '', effortFrom: eff.from };
 }
 
 /* ---------- V3.2 (16 Sep) Agent Teams: the lead plans, the desks work at once, the lead writes the final ---------- */
-const nameOf = id => id === 'lead' ? 'the lead' : (AGENTS.find(a => a.id === id)?.name || id);
+const nameOf = id => id === OFFICE_MANAGER.id ? OFFICE_MANAGER.name : id === 'lead' ? 'the lead' : (AGENTS.find(a => a.id === id)?.name || id);
 const routineLineFor = task => task.routine ? `\nThis is a routine (${task.when}): it runs on the office's own clock and the owner is not at the keyboard. It is now ${new Date().toLocaleString([], { weekday: 'long', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' })}. Do the work for now.`
   : task.dueAt ? `\nThis task was scheduled in advance for ${new Date(task.dueAt).toLocaleString([], { weekday: 'long', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' })} and is running now; the owner is not at the keyboard. Do the work for now.` : '';
-async function runTeam(task, mode) {
-  const lead = AGENTS.find(x => x.id === task.agent), dept = lead.department;
+async function runTeam(task, mode, retryFeedback) {
+  const managed = task.team.lead === OFFICE_MANAGER.id;
+  const lead = managed ? OFFICE_MANAGER : AGENTS.find(x => x.id === task.agent);
   refreshSkills();
   const index = vaultIndex();
-  const seats = AGENTS.filter(a => a.department === dept).map(a => ({ id: a.id, lead: a.lead, name: a.name, role: a.role, does: a.does, skills: skills.names(a) }));
-  const max = Math.min(TEAMS.max, teams.askedSize(task.text) || TEAMS.max);
-  // 1. the plan — the lead splits the request across the desks (Sonnet, no tools: a JSON job)
-  const pp = teams.planPrompt({ business: cfg.name, deptName: DEPTS[dept].name, lead, seats, text: task.text, title: task.title, max, notes: contextText(index, relevantNotes(index, dept, task.title + ' ' + task.text, 3)).slice(0, 4000) });
-  let plan;
-  try { plan = teams.parsePlan(await ask(pp.system, pp.user, { maxTokens: 1400, timeout: 150000, model: 'sonnet' }), { seats, lead, max, fallback: task }); }
-  catch (e) { plan = { pieces: [{ agent: lead.id, title: task.title, text: task.text }], why: '', solo: true, error: e.message }; }
-  task.team = { ...(task.team || {}), lead: lead.id, max, pieces: plan.pieces.map(p => ({ ...p, state: 'next' })), messages: [], why: plan.why, solo: plan.solo, plannedAt: Date.now() };
-  persist(task);
-  console.log(`  ⚑ ${task.id} team of ${plan.pieces.length}: ${plan.pieces.map(p => p.agent).join(' + ')}${plan.why ? ' — ' + plan.why : ''}`);
-  // 2. the pieces — one Claude process per desk, at the same time (at most `max` in flight)
+  const max = TEAMS.max;
+  if (!managed) {
+    // Department-led routines and explicitly scoped teams plan when they run.
+    const dept = lead.department;
+    const seats = AGENTS.filter(a => a.department === dept).map(a => ({ ...a, skills: skills.names(a) }));
+    const size = Math.min(max, teams.askedSize(task.text) || max);
+    const pp = teams.planPrompt({ business: cfg.name, deptName: DEPTS[dept].name, lead, seats, text: task.text, title: task.title, max: size, notes: contextText(index, relevantNotes(index, dept, task.title + ' ' + task.text, 3)).slice(0, 4000) });
+    let plan;
+    try { plan = teams.parsePlan(await ask(pp.system, pp.user, { maxTokens: 1400, timeout: 150000, model: 'sonnet' }), { seats, lead, max: size, fallback: task }); }
+    catch { plan = teams.parsePlan('', { seats, lead, max: size, fallback: task }); }
+    Object.assign(task.team, { max: size, pieces: plan.pieces.map(p => ({ ...p, state: 'next' })), messages: [], why: plan.why, solo: plan.solo, plannedAt: Date.now() });
+    persist(task);
+  }
+  console.log(`  ⚑ ${task.id} assigned by ${nameOf(lead.id)}: ${task.team.pieces.map(p => p.agent).join(' + ')}`);
   const ids = task.team.pieces.map(p => p.agent);
-  await teams.pool(task.team.pieces, max, async piece => {
+  await teams.workPlan(task.team.pieces, max, async (piece, inputs) => {
+    if (retryFeedback && piece.state === 'done' && !piece.error) return;
     const a = AGENTS.find(x => x.id === piece.agent);
     piece.state = 'doing'; piece.startedAt = Date.now(); persist(task);
     try {
-      const read = relevantNotes(index, dept, piece.title + ' ' + piece.text, 3);
+      const failed = inputs.filter(p => p.error);
+      if (failed.length) throw new Error('Missing work from ' + failed.map(p => nameOf(p.agent)).join(', '));
+      const read = relevantNotes(index, a.department, piece.title + ' ' + piece.text, 3);
       const system = agentSystem(a, index, read, { extra: teams.teamSection({ me: a, lead, pieces: task.team.pieces, nameOf }), words: 220 });
-      const user = `Task (the whole request, for context): ${task.title}\nOwner's request: ${task.text}\n\nYOUR PIECE: ${piece.title}\n${piece.text}` + routineLineFor(task) + (mode === 'draft' ? modeLineFor('draft', task) : '');
+      const user = (retryFeedback ? 'Owner correction: ' + retryFeedback + '\n' : '') + `Task (the whole request, for context): ${task.title}\nOwner's request: ${task.text}\n\nYOUR PIECE: ${piece.title}\n${piece.text}` + routineLineFor(task) + (mode === 'draft' ? modeLineFor('draft', task) : '') +
+        (inputs.length ? '\n\nCompleted work for your reference:\n' + inputs.map(p => `${nameOf(p.agent)} — ${p.title}\n${p.result}`).join('\n\n') : '');
       const { pick, eff } = pickFor(task, a);
-      const { text, tools, modelId: ran } = await askX(system, user, { model: pick.model, effort: eff.effort });
+      const { text, tools, modelId: ran, issue } = await workInApps(task, piece.text, system, user, { model: pick.model, effort: eff.effort }, mode, retryFeedback);
       const { body, messages } = teams.parseMessages(text, ids);
-      Object.assign(piece, { result: body || '(empty)', tools: toolKeys(tools), used: mcp.namesOf(tools), read, modelId: ran, error: !text });
+      Object.assign(piece, { result: body || 'The specialist returned no deliverable.', tools: toolKeys(tools), used: mcp.namesOf(tools), read, modelId: ran, error: !!issue || !body });
       for (const m of messages) task.team.messages.push({ from: a.id, to: m.to === lead.id ? 'lead' : m.to, text: m.text, at: Date.now() });
     } catch (e) { Object.assign(piece, { result: 'Could not complete this piece: ' + e.message, error: true }); }
-    piece.state = 'done'; piece.doneAt = Date.now(); persist(task);
+    piece.state = piece.error ? 'failed' : 'done'; piece.doneAt = Date.now(); persist(task);
     console.log(`    ${piece.error ? '✗' : '✓'} ${a.name}: ${piece.title} (${(piece.result || '').length} chars${piece.tools?.length ? ', tools: ' + piece.tools.join(' ') : ''})`);
   });
   // 3. the final — the lead writes the deliverable from the pieces and the notes
@@ -305,25 +355,109 @@ async function runTeamLead(task, feedback, mode) {
   refreshSkills();
   const index = vaultIndex();
   const read = relevantNotes(index, lead.department, task.title + ' ' + task.text);
-  const system = agentSystem(lead, index, read, { extra: `TEAM\nYou lead this team. The pieces below were done by your teammates (one of them may be yours). You write the finished deliverable from them.`, words: 450 });
+  const managed = tm.lead === OFFICE_MANAGER.id;
+  const system = managed ? `You are the ${OFFICE_MANAGER.name} of ${cfg.name}. Return one finished answer from the actual results of the assignments you delegated. Preserve the requested deliverables and constraints. Explicitly identify missing work. Never claim an action a worker did not report completing.\n\nCompany context\n${businessContext(index)}` :
+    agentSystem(lead, index, read, { extra: 'TEAM\nYou lead this team. Write the finished deliverable from the work your teammates delivered.', words: 450 });
   const user = teams.synthPrompt({ task, pieces: tm.pieces || [], messages: tm.messages || [], nameOf, feedback: mode === 'approve' ? null : feedback }) + routineLineFor(task) + modeLineFor(mode, task);
   const { pick, eff } = pickFor(task, lead);
-  const { text, tools, modelId: ran } = await askX(system, user, { model: pick.model, effort: eff.effort, maxTokens: 6000 });
-  if (!text) throw new Error('Claude returned nothing');
+  const combineOnly = managed && mode !== 'approve';
+  let final;
+  if (combineOnly && !feedback && tm.combine === 'sections') {
+    final = { text: assembleSections(task, nameOf), tools: [], modelId: null };
+    tm.compilation = 'sections';
+  } else {
+    try {
+      const execute = mode === 'approve' ? (sys, prompt, opts) => workInApps(task, task.draft, sys, prompt, opts, mode) : askX;
+      final = await execute(system, user, { model: pick.model, effort: eff.effort || (codex && combineOnly ? 'low' : null), maxTokens: 6000,
+        timeout: combineOnly && !eff.effort ? Math.min(RUN_TIMEOUT, 90000) : RUN_TIMEOUT, tools: !combineOnly });
+      if (!final.text) throw new Error('The coordinator returned an empty deliverable.');
+      if (managed) tm.compilation = 'manager';
+    } catch (e) {
+      if (!combineOnly || feedback) throw e;
+      // Deliver the finished work without repeating any specialist's tool actions.
+      tm.compilation = 'specialist-results';
+      final = { text: assembleSections(task, nameOf), tools: [], modelId: null };
+      console.warn('Office Manager returned the specialists’ results directly:', e.message);
+    }
+  }
+  const { text, tools, modelId: ran } = final;
   const allTools = [...new Set([...(tm.pieces || []).flatMap(p => p.tools || []), ...toolKeys(tools)])];
   const allUsed = [...new Set([...(tm.pieces || []).flatMap(p => p.used || []), ...mcp.namesOf(tools)])];
   const allRead = [...new Set([...read, ...(tm.pieces || []).flatMap(p => p.read || [])])];
-  return { result: text, read: allRead, tools: allTools, used: allUsed, skills: skills.names(lead), modelUsed: pick.model, modelFrom: pick.from, modelId: ran, effortUsed: eff.effort || '', effortFrom: eff.from, team: tm };
+  const failed = tm.pieces.filter(p => p.error);
+  const result = failed.length ? text + '\n\nIncomplete assignments\n' + failed.map(p => `- ${nameOf(p.agent)}: ${p.title}`).join('\n') : text;
+  const usedSkills = managed ? [...new Set(tm.pieces.flatMap(p => skills.names(AGENTS.find(a => a.id === p.agent))))] : skills.names(lead);
+  return { result, error: !!final.issue || failed.length > 0, read: allRead, tools: allTools, used: allUsed, skills: usedSkills, modelUsed: pick.model, modelFrom: pick.from, modelId: ran, effortUsed: eff.effort || '', effortFrom: eff.from, team: tm };
 }
 function writeNote(task) { // the deliverable becomes a note in the brain, linked to what was read
   fs.mkdirSync(NOTES_DIR, { recursive: true });
   const a = AGENTS.find(x => x.id === task.agent);
-  const name = `${new Date(task.doneAt).toISOString().slice(0, 10)} ${slug(task.title)}`;
-  const body = `---\nagent: ${a.name}\ndepartment: ${DEPTS[a.department].name}\ntask: ${task.id}\ndone: ${new Date(task.doneAt).toISOString()}${task.used?.length ? '\ntools: ' + task.used.join(', ') : ''}${task.skills?.length ? '\nskills: ' + task.skills.join(', ') : ''}${task.routine ? '\nroutine: ' + task.when + (task.late ? ' (late)' : '') : ''}${task.modelUsed ? '\nmodel: ' + modelName(task.modelUsed) + (task.modelFrom && task.modelFrom !== 'office' ? ' (' + task.modelFrom + ')' : '') : ''}${task.effortUsed ? '\neffort: ' + task.effortUsed + (task.effortFrom && task.effortFrom !== 'model' ? ' (' + task.effortFrom + ')' : '') : ''}${task.approved ? '\napproved: ' + new Date(task.approvedAt).toISOString() : ''}${task.team?.pieces?.length ? '\nteam: ' + task.team.pieces.map(p => nameOf(p.agent)).join(', ') : ''}\n---\n` +
+  const baseName = `${new Date(task.doneAt).toISOString().slice(0, 10)} ${slug(task.title)}`;
+  let name = task.note || baseName;
+  const existing = path.join(NOTES_DIR, name + '.md');
+  if (fs.existsSync(existing) && !fs.readFileSync(existing, 'utf8').split(/\r?\n/).includes(`task: ${task.id}`)) name = `${baseName}-${task.id}`;
+  const body = `---${task.assignedBy === OFFICE_MANAGER.id ? '\nassigned_by: Office Manager' : ''}\nagent: ${a.name}\ndepartment: ${DEPTS[a.department].name}\ntask: ${task.id}\ndone: ${new Date(task.doneAt).toISOString()}${task.used?.length ? '\ntools: ' + task.used.join(', ') : ''}${task.skills?.length ? '\nskills: ' + task.skills.join(', ') : ''}${task.routine ? '\nroutine: ' + task.when + (task.late ? ' (late)' : '') : ''}${task.modelUsed ? '\nmodel: ' + modelName(task.modelUsed) + (task.modelFrom && task.modelFrom !== 'office' ? ' (' + task.modelFrom + ')' : '') : ''}${task.effortUsed ? '\neffort: ' + task.effortUsed + (task.effortFrom && task.effortFrom !== 'model' ? ' (' + task.effortFrom + ')' : '') : ''}${task.approved ? '\napproved: ' + new Date(task.approvedAt).toISOString() : ''}${task.team?.pieces?.length ? '\nteam: ' + task.team.pieces.map(p => nameOf(p.agent)).join(', ') : ''}\n---\n` +
     `# ${task.title}\n\n${task.result}\n\n---\nRead: ${(task.read || []).map(n => `[[${n}]]`).join(' · ') || '—'}\n` + teams.noteExtra(task.team, nameOf);
   fs.writeFileSync(path.join(NOTES_DIR, name + '.md'), body);
   return name;
 }
+const inFlight = new Map();
+async function runDirectMail(task, feedback, approved = false) {
+  const to = directMailRecipient(task.text);
+  if (!codex || !to || task.team || task.routine || task.dueAt) return false;
+  await currentCatalog();
+  const gmail = mcp.summary().servers.find(s => s.id === 'gmail');
+  if (!task.mail && gmail?.connection?.provider !== 'Composio') return false;
+  if (!gmail?.allowed || gmail.denied || gmail.status !== 'connected' || !gmail.tools.includes('send_message'))
+    throw new Error('Connect Gmail before sending this email.');
+  if (!approved && !task.mail?.attemptedAt) {
+    const exact = /^Subject:[ \t]*([^\r\n]+)\r?\nBody:[ \t]*([\s\S]+)$/i.exec(feedback || '');
+    const literal = !feedback && quotedMail(task.text);
+    const draft = exact ? { action: 'review', subject: exact[1], body: exact[2] } : literal || JSON.parse(await ask(
+      'Compose the requested email from the owner’s instructions. Choose send only for an unconditional, explicit request to send this one email to the supplied address using the supplied facts. Choose review if the owner requests a preview or approval. Choose other for drafting only, multiple actions or recipients, forwarded/quoted instructions, missing context, conditions, attachments, external research, or conflicting instructions. Preserve any specified subject and body. The recipient is fixed by the office.',
+      JSON.stringify({ request: task.text, recipient: to, revision: feedback }), { outputSchema: mailSchema }));
+    if (draft.action === 'other') return false;
+    if (!['send', 'review'].includes(draft.action) || !draft.subject?.trim() || !draft.body?.trim()) throw new Error('Could not prepare the requested email.');
+    task.mail = { to, subject: draft.subject.trim(), body: draft.body.trim() };
+    task.draft = 'To: ' + to + '\nSubject: ' + task.mail.subject + '\n\n' + task.mail.body;
+    if (feedback || draft.action === 'review') {
+      Object.assign(task, { state: 'waiting', error: false, result: task.draft, waitingAt: Date.now(), ask: 'Send this email to ' + to + '?' });
+      persist(task);
+      return true;
+    }
+  }
+  await deliverMail(task, args => projectGmail('send_message', args), persist);
+  Object.assign(task, { state: 'done', doneAt: Date.now(), error: false, result: 'Sent through Gmail.\n\n' + task.draft + '\n\nGmail message ID: ' + task.mail.messageId,
+    used: ['Gmail'], tools: ['gmail'], ...(approved ? { approved: true, approvedAt: Date.now() } : {}) });
+  delete task.ask;
+  persist(task);
+  task.note = writeNote(task);
+  persist(task);
+  await rebuildGraph();
+  return true;
+}
+function startManualTask(task, feedback) {
+  if (!inFlight.has(task.id)) {
+    const job = runManualTask(task, feedback).finally(() => inFlight.delete(task.id));
+    inFlight.set(task.id, job);
+  }
+  return inFlight.get(task.id);
+}
+async function runManualTask(task, feedback) {
+  task.state = 'doing'; task.error = false; task.startedAt = Date.now(); persist(task);
+  try {
+    if (await runDirectMail(task, feedback)) return task;
+    const { result, read, tools, used, skills: sk, modelUsed, modelFrom, modelId: ran, effortUsed, effortFrom, team, error } = await run(task, feedback);
+    Object.assign(task, { state: error ? 'failed' : 'done', doneAt: Date.now(), result, read, tools, used, skills: sk, error: !!error, modelUsed, modelFrom, modelId: ran, effortUsed, effortFrom, ...(team ? { team } : {}) });
+    if (!error) { task.note = writeNote(task); await rebuildGraph(); }
+  } catch (e) {
+    Object.assign(task, { state: 'failed', doneAt: Date.now(), result: 'Could not complete this task: ' + e.message, error: true });
+  }
+  persist(task);
+  console.log(`${task.error ? '✗' : '✓'} ${task.id} ${task.error ? 'failed' : 'done'} (${task.result.length} chars${task.tools?.length ? ', tools: ' + task.tools.join(' ') : ''}${task.note ? ', note: ' + task.note : ''})`);
+  return task;
+}
+
 async function chat(agentId, text, history) {
   const a = AGENTS.find(x => x.id === agentId); if (!a) throw new Error('unknown agent');
   const d = DEPTS[a.department]; refreshSkills();
@@ -357,6 +491,10 @@ let queue = Promise.resolve();
 const enqueue = fn => { const p = queue.then(fn, fn); queue = p.catch(() => {}); return p; };
 function fire(r, { due = Date.now(), late = false, by = 'routine' } = {}) { // the routine becomes a task and runs here, page or no page
   const task = { id: nid(), dept: r.dept, agent: r.agent, title: r.title, text: r.text, plan: r.plan || [], eta: 15, why: '', state: 'next', addedAt: Date.now(), by, routine: r.id, when: r.desc || describe(r.when), needsOk: r.needsOk, due, late, routineModel: r.model || undefined, routineEffort: r.effort || undefined, team: r.team && TEAMS.enabled ? { lead: r.agent, asked: 'routine' } : undefined };
+  if (r.assignedBy === OFFICE_MANAGER.id) {
+    task.assignedBy = r.assignedBy;
+    if (TEAMS.enabled && r.pieces?.length) task.team = { lead: OFFICE_MANAGER.id, combine: r.combine, pieces: r.pieces.map(p => ({ ...p, state: 'next' })), messages: [], plannedAt: Date.now() };
+  }
   const list = load(); list.push(task); save(list);
   routines.advance(RSTATE, r, Date.now(), task.id, late); routines.saveState(DATA, RSTATE);
   console.log(`⏱ ${task.id} → ${task.agent}: ${task.title}${late ? ' (LATE · was due ' + new Date(due).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + ')' : ''}`);
@@ -367,14 +505,16 @@ async function runServerTask(id, { feedback, approve } = {}) {
   let list = load(); const task = list.find(t => t.id === id); if (!task) return null;
   task.state = 'doing'; task.startedAt = Date.now(); delete task.ask; save(list);
   try {
+    if (task.mail && await runDirectMail(task, feedback, !!approve)) return task;
     const out = await run(task, feedback, approve ? 'approve' : task.needsOk ? 'draft' : 'routine');
     if (approve) { task.result = (task.draft || task.result) + '\n\n---\nAFTER YOUR OK\n' + out.result; task.approved = true; task.approvedAt = Date.now(); }
     else task.result = out.result;
-    Object.assign(task, { read: out.read, tools: [...new Set([...(task.tools || []), ...out.tools])], used: [...new Set([...(task.used || []), ...out.used])], skills: out.skills, error: false, modelUsed: out.modelUsed, modelFrom: out.modelFrom, modelId: out.modelId, effortUsed: out.effortUsed, effortFrom: out.effortFrom, ...(out.team ? { team: out.team } : {}) });
-    if (task.needsOk && !approve) { task.state = 'waiting'; task.draft = out.result; task.waitingAt = Date.now(); task.ask = routines.askLine(task); }
+    Object.assign(task, { read: out.read, tools: [...new Set([...(task.tools || []), ...out.tools])], used: [...new Set([...(task.used || []), ...out.used])], skills: out.skills, error: !!out.error, modelUsed: out.modelUsed, modelFrom: out.modelFrom, modelId: out.modelId, effortUsed: out.effortUsed, effortFrom: out.effortFrom, ...(out.team ? { team: out.team } : {}) });
+    if (task.needsOk && !approve && !out.error) { task.state = 'waiting'; task.draft = out.result; task.waitingAt = Date.now(); task.ask = routines.askLine(task); }
+    else if (out.error) { task.state = 'failed'; task.doneAt = Date.now(); }
     else { task.state = 'done'; task.doneAt = Date.now(); task.note = writeNote(task); await rebuildGraph(); }
   } catch (e) {
-    Object.assign(task, { state: 'done', doneAt: Date.now(), result: 'Could not complete this task: ' + e.message, error: true });
+    Object.assign(task, { state: 'failed', doneAt: Date.now(), result: 'Could not complete this task: ' + e.message, error: true });
   }
   list = load(); const i = list.findIndex(t => t.id === task.id); if (i >= 0) list[i] = task; save(list);
   console.log(`${task.error ? '✗' : task.state === 'waiting' ? '⏸' : '✓'} ${task.id} ${task.error ? 'failed' : task.state === 'waiting' ? 'waiting for your OK' : 'done'} (${task.result.length} chars${task.tools?.length ? ', tools: ' + task.tools.join(' ') : ''}${task.note ? ', note: ' + task.note : ''})`);
@@ -399,7 +539,12 @@ const uniqueId = (base, list) => { let id = base || 'routine', n = 2; while (lis
 function editRoutine(id, patch) { const r = rlist.routines.find(x => x.id === id); if (!r) return null; Object.assign(r, patch); routines.save(BRAIN, rlist.routines); return loadRoutines().find(x => x.id === id); }
 function removeRoutine(id) { const n = rlist.routines.length; rlist.routines = rlist.routines.filter(x => x.id !== id); if (rlist.routines.length !== n) routines.save(BRAIN, rlist.routines); loadRoutines(); return rlist.routines.length !== n; }
 // a sentence (or the REPEAT picker) → a routine in the brain file. Claude names the agent, the title and whether it needs the OK.
-async function makeRoutine({ dept, text, when, agent, needsOk, model, effort }) {
+async function makeRoutine({ dept: requestedDept, text, when, agent, needsOk, model, effort }) {
+  if (requestedDept != null && !DEPT_KEYS.includes(requestedDept)) return { error: 'unknown department' };
+  // A routine created in an agent's chat keeps that assignment.
+  const assignee = AGENTS.find(a => a.id === agent && (!requestedDept || a.department === requestedDept));
+  const scope = requestedDept ?? assignee?.department;
+  if (scope && !routines.ALLOWED.includes(scope)) return { error: routines.refusal(scope), refused: true };
   let taskText = String(text || '').trim(), w = when, parsed = null;
   if (!w) {
     parsed = parseWhen(taskText);
@@ -410,10 +555,12 @@ async function makeRoutine({ dept, text, when, agent, needsOk, model, effort }) 
   }
   if (!validWhen(w)) return { error: 'That schedule is not complete.' };
   if (!taskText) return { error: 'What should happen? The sentence has a time but no task.' };
+  const r = await route(taskText, scope, { max: !scope && TEAMS.enabled ? TEAMS.max : 1, teamRequested: teams.intent(taskText) });
+  const unsupported = [r.dept, ...r.pieces.map(p => p.dept)].find(d => !routines.ALLOWED.includes(d));
+  if (unsupported) return { error: routines.refusal(unsupported), refused: true };
   loadRoutines();
-  const r = await route(dept, taskText);
-  const a = agent && AGENTS.find(x => x.id === agent && x.department === dept) ? agent : r.agent;
-  const v = routines.validate({ id: uniqueId(slug(r.title).slice(0, 40), rlist.routines), dept, agent: a, title: r.title, text: taskText, when: w, needsOk: typeof needsOk === 'boolean' ? needsOk : r.needsOk, plan: r.plan, model: normModel(model) || undefined, effort: normEffort(effort) || undefined }, AGENTS, rlist.routines);
+  const v = routines.validate({ id: uniqueId(slug(r.title).slice(0, 40), rlist.routines), dept: r.dept, agent: assignee?.id ?? r.agent, title: r.title, text: taskText, when: w, needsOk: typeof needsOk === 'boolean' ? needsOk : r.needsOk, plan: r.plan, model: normModel(model) || undefined, effort: normEffort(effort) || undefined,
+    assignedBy: scope ? undefined : OFFICE_MANAGER.id, pieces: r.pieces, combine: r.combine }, AGENTS, rlist.routines);
   if (v.problems.length) return { error: v.problems.join('; ') };
   rlist.routines.push(v.routine); routines.save(BRAIN, rlist.routines);
   const out = loadRoutines().find(x => x.id === v.routine.id);
@@ -449,33 +596,125 @@ async function routinesChat(a, text) {
 /* ---------- http ---------- */
 const json = (res, code, body) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(body)); };
 const body = req => new Promise((resolve, reject) => { let s = ''; req.on('data', d => { s += d; }); req.on('end', () => { try { resolve(s ? JSON.parse(s) : {}); } catch (e) { reject(e); } }); });
+async function devicePairing(req) {
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > 8192) throw new Error('The pairing details are too long.');
+    chunks.push(chunk);
+  }
+  let input;
+  try { input = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+  catch { throw new Error('Enter your BlueBubbles server address and password.'); }
+  await pairMac(input?.address, input?.password);
+}
 
 await rebuildGraph();
-const discovering = mcp.discover().then(l => { console.log(`  connectors: ${l.filter(s => s.status === 'connected').length} connected of ${l.length} (claude mcp list)`); return l; });
+let catalogRequest;
+async function discoverConnectors(fresh = false) {
+  if (fresh && catalogRequest) await catalogRequest;
+  if (!catalogRequest) catalogRequest = (async () => {
+    if (!codex) return mcp.discover();
+    try { mcp.setCodexServers(await codex.refresh()); }
+    catch { console.warn('Codex tool catalog unavailable'); mcp.setCodexServers([], 'Could not read the Codex tool catalog'); }
+    return mcp.list();
+  })().finally(() => { catalogRequest = null; });
+  return catalogRequest;
+}
+function currentCatalog(background = false) {
+  const last = mcp.summary().discoveredAt;
+  if (!last) return discovering;
+  if (codex && Date.now() - last > 60000) {
+    const checking = discoverConnectors();
+    if (!background) return checking;
+  }
+  return background ? mcp.list() : catalogRequest || mcp.list();
+}
+const appConnections = createAppConnections({
+  lookup: id => mcp.summary().servers.find(s => s.id === id),
+  refresh: force => force ? discoverConnectors(true) : currentCatalog(true),
+  authorize: (id, onAuthorize, signal) => codex.authorize(id, onAuthorize, signal),
+  accountLink: (id, signal) => codex.accountLink(id, signal),
+});
+const manageApplications = applicationSettings({
+  catalog: () => mcp.summary().servers, refresh: () => discoverConnectors(true),
+  stop: id => appConnections.stopApp(id), disconnect: id => codex.disconnect(id), reserved: () => codex.reserved()
+});
+const discovering = discoverConnectors().then(list => {
+  console.log(`  connectors: ${list.filter(s => s.status === 'connected').length} connected of ${list.length}`);
+  return list;
+});
 const agentsOut = () => { const setup = setupMap(); return AGENTS.map(a => ({ id: a.id, name: a.name, role: a.role, does: a.does, tools: a.tools, brief: a.brief || '', model: a.model || '', effort: a.effort || '', skills: skills.names(a), lessons: learn.count(BRAIN, a.id), department: a.department, lead: a.lead,
   interviewer: leadOf(a.department).id === a.id, setUp: setup[a.department] })); };
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
+  const host = req.headers.host;
+  if (![ `localhost:${cfg.port}`, `127.0.0.1:${cfg.port}` ].includes(host) ||
+      (req.headers.origin && req.headers.origin !== 'http://' + host)) return json(res, 403, { error: 'Use the local office URL' });
   try {
+    if (url.pathname === '/api/applications' || url.pathname.startsWith('/api/applications/')) {
+      res.setHeader('Cache-Control', 'no-store');
+      if (req.headers['x-office-connection'] !== '1') return json(res, 403, { error: 'Use Applications in the office.' });
+      if (!codex) return json(res, 409, { error: 'Application management requires the Codex backend.' });
+      if (!['GET','POST'].includes(req.method)) return json(res, 405, { error: 'Method unavailable.' });
+      await currentCatalog(false);
+      if (req.method === 'POST' && req.headers['content-type']?.split(';')[0] !== 'application/json') return json(res, 415, { error: 'Expected JSON.' });
+      try {
+        const input = req.method === 'POST' ? await body(req) : {};
+        return json(res, 200, await manageApplications(req, url, input));
+      } catch (error) {
+        const safe = error instanceof Error && !/https?:|credential.*key|api[_ -]?key|^\d{3}|stderr|Command failed/i.test(error.message);
+        return json(res, 400, { error: safe ? error.message.slice(0, 180) : 'The provider could not complete this application request.' });
+      }
+    }
+    const appConnect = /^\/api\/apps\/([a-zA-Z0-9_-]+)\/connect$/.exec(url.pathname);
+    const devicePair = url.pathname === '/api/apps/imessage/pair';
+    const attempt = /^\/api\/app-connections\/([a-f0-9-]{36})$/.exec(url.pathname);
+    if (appConnect || attempt || devicePair) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      if (attempt ? !['GET', 'DELETE'].includes(req.method) : req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' });
+      // The custom header requires a same-origin script; a drive-by form cannot start or cancel a login.
+      if (req.headers['x-office-connection'] !== '1') return json(res, 403, { error: 'Open this app from the office' });
+      await discovering;
+      if (devicePair) {
+        const app = mcp.summary().servers.find(s => s.id === 'imessage');
+        if (!app?.allowed || app.denied || app.status === 'disabled' || app.login !== 'device') return json(res, 403, { error: 'Device pairing is unavailable in this office.' });
+        if (app.status === 'connected') return json(res, 200, { state: 'connected', server: app });
+        if (req.headers['content-type']?.split(';')[0] !== 'application/json') return json(res, 415, { error: 'Use the office pairing form.' });
+        try { await devicePairing(req); }
+        catch (e) { return json(res, 400, { message: e.message }); }
+        await discoverConnectors(true);
+        const linked = mcp.summary().servers.find(s => s.id === 'imessage');
+        return linked?.status === 'connected' ? json(res, 200, { state: 'connected', server: linked })
+          : json(res, 503, { message: 'Pairing was saved. Check that your Mac is online and try again.' });
+      }
+      const result = appConnect ? appConnections.start(appConnect[1])
+        : req.method === 'DELETE' ? appConnections.cancel(attempt[1]) : appConnections.get(attempt[1]);
+      return result ? json(res, 200, result) : json(res, 404, { error: 'This app or sign-in is no longer available.' });
+    }
     if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/command-centre-v2.html' || url.pathname === '/dark')) {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
       const page = fs.readFileSync(HTML, 'utf8');
       return res.end(url.pathname === '/dark' ? page.replace('<body>', '<body class="dark">') : page); // /dark: the same file, opened in dark mode
     }
-    if (url.pathname === '/api/health') return json(res, 200, { ok: true, version, backend, model: cfg.model, modelName: modelName(cfg.model), models: MODEL_KEYS, effort: cfg.effort || '', efforts: EFFORT_KEYS, name: cfg.name, brain: BRAIN, notes: graph.notes, depts: DEPT_KEYS,
-      agents: agentsOut(), setup: setupMap(), routines: (l => ({ count: l.length, paused: l.filter(r => r.paused).length, depts: routines.ALLOWED }))(loadRoutines()), roster: { customised: roster.customised, briefed: roster.briefed, files: roster.files, problems: roster.problems }, skills: (({ count, shipped, brain, problems }) => ({ count, shipped, brain, problems }))(skills.summary()), tools: backend === 'claude-cli', mcp: mcp.summary(), teams: TEAMS, browser: mcp.summary().browser });
+    if (url.pathname === '/api/health') return json(res, 200, { ok: true, version, backend, model: cfg.model, modelName: modelName(cfg.model), models: codex ? ['codex'] : MODEL_KEYS, effort: cfg.effort || '', efforts: EFFORT_KEYS, name: cfg.name, brain: BRAIN, notes: graph.notes, depts: DEPT_KEYS,
+      agents: agentsOut(), setup: setupMap(), routines: (l => ({ count: l.length, paused: l.filter(r => r.paused).length, depts: routines.ALLOWED }))(loadRoutines()), roster: { customised: roster.customised, briefed: roster.briefed, files: roster.files, problems: roster.problems }, skills: (({ count, shipped, brain, problems }) => ({ count, shipped, brain, problems }))(skills.summary()), tools: backend !== 'anthropic-sdk', mcp: mcp.summary(), teams: TEAMS, browser: mcp.summary().browser });
     if (url.pathname === '/api/agents') return json(res, 200, { agents: agentsOut(), problems: roster.problems, files: roster.files });
     if (url.pathname === '/api/skills') return json(res, 200, refreshSkills().summary()); // reloads from disk: edit a skill, hit this, see it
     if (url.pathname === '/api/lessons') return json(res, 200, { dir: learn.dir(BRAIN), agents: AGENTS.map(a => ({ id: a.id, name: a.name, ...learn.read(BRAIN, a.id) })).filter(x => x.rules.length || x.oneOffs.length) });
-    if (url.pathname === '/api/mcp') { if (url.searchParams.get('refresh') === '1') await mcp.discover(); else await discovering; return json(res, 200, { ...mcp.summary(), tools: backend === 'claude-cli' }); }
+    if (url.pathname === '/api/mcp') {
+      if (url.searchParams.get('refresh') === '1') await discoverConnectors(true);
+      else await currentCatalog(url.searchParams.get('wait') !== '1');
+      return json(res, 200, { ...mcp.summary(), refreshing: !!catalogRequest, tools: backend !== 'anthropic-sdk' });
+    }
     if (url.pathname === '/api/brain') return json(res, 200, graph);
     if (url.pathname === '/api/usage') return json(res, 200, await getUsage(url.searchParams.get('refresh') === '1')); // V3.6: the plan's gauge (never a 500: unavailable is an answer)
     if (url.pathname === '/api/tasks' && req.method === 'GET') return json(res, 200, load());
     if (url.pathname === '/api/routines' && req.method === 'GET') return json(res, 200, routinesOut());
     if (url.pathname === '/api/routines' && req.method === 'POST') {
       const b = await body(req);
-      if (!DEPTS[b.dept] || b.dept === 'brain') return json(res, 400, { error: 'unknown department' });
-      if (!routines.ALLOWED.includes(b.dept)) return json(res, 400, { error: routines.refusal(b.dept), refused: true });
       const r = await makeRoutine({ dept: b.dept, text: b.text, when: b.when, agent: b.agent, needsOk: b.needsOk, model: b.model, effort: b.effort });
       return json(res, r.error ? 400 : 200, r);
     }
@@ -496,27 +735,39 @@ const server = http.createServer(async (req, res) => {
       editRoutine(r.id, patch); return json(res, 200, { ok: true, routines: loadRoutines() });
     }
     if (url.pathname === '/api/tasks' && req.method === 'POST') {
-      const { dept, text, model, effort, team, at } = await body(req);
-      if (!DEPTS[dept] || dept === 'brain') return json(res, 400, { error: 'unknown department' });
+      const { dept: requestedDept, text, model, effort, team, at } = await body(req);
+      if (requestedDept != null && !DEPT_KEYS.includes(requestedDept)) return json(res, 400, { error: 'unknown department' });
       if (!text || !String(text).trim()) return json(res, 400, { error: 'empty task' });
       const dueAt = at ? (typeof at === 'number' ? at : Date.parse(at)) : null; // V3.2.1: a task for a date
       if (at && !(dueAt > 0)) return json(res, 400, { error: 'at must be a time (ms or ISO)' });
       if (dueAt && dueAt < Date.now() - 60000) return json(res, 400, { error: 'that time has passed — pick one that is still ahead' });
-      const r = await route(dept, String(text).trim());
-      const asTeam = TEAMS.enabled && (team === true || teams.intent(text)); // V3.2 (16 Sep): TEAM in the bar, or "as a team" in the sentence → the lead owns it and splits it
-      const task = { id: nid(), dept, agent: asTeam ? leadOf(dept).id : r.agent, title: r.title, text: String(text).trim(), plan: r.plan, eta: r.eta, why: asTeam ? `team — ${leadOf(dept).name} splits it across the desks` : r.why, state: 'next', addedAt: Date.now(), by: 'you', model: normModel(model) || undefined, effort: normEffort(effort) || undefined, // model/effort: set on this task (beats routine, agent, office)
-        team: asTeam ? { lead: leadOf(dept).id, asked: team === true ? 'you' : 'text' } : undefined };
+      const managed = requestedDept == null;
+      const teamRequested = team === true || teams.intent(text);
+      const max = managed && TEAMS.enabled ? Math.min(TEAMS.max, teams.askedSize(text) || TEAMS.max) : 1;
+      const r = await route(String(text).trim(), requestedDept, { max, teamRequested });
+      const scopedTeam = !managed && TEAMS.enabled && teamRequested;
+      const dept = r.dept, now = Date.now();
+      const task = { id: nid(), dept, agent: scopedTeam ? leadOf(dept).id : r.agent, title: r.title, text: String(text).trim(), plan: r.plan, eta: r.eta, why: r.why,
+        state: 'next', addedAt: now, by: 'you', model: normModel(model) || undefined, effort: normEffort(effort) || undefined };
+      if (managed) {
+        task.assignedBy = OFFICE_MANAGER.id;
+        if (r.routedByRoster) task.routedByRoster = true;
+        if (r.pieces.length) task.team = { lead: OFFICE_MANAGER.id, combine: r.combine, pieces: r.pieces, why: r.why, messages: [], plannedAt: now };
+      } else if (scopedTeam) task.team = { lead: task.agent, asked: team === true ? 'you' : 'text' };
       if (dueAt) { task.state = 'scheduled'; task.dueAt = dueAt; task.needsOk = r.needsOk; } // waits for its minute; needsOk decides whether it then waits for the OK
       const list = load(); list.push(task); save(list);
-      console.log(`+ ${task.id} → ${task.agent}: ${task.title}${asTeam ? ' (team)' : ''}${dueAt ? ' · scheduled ' + untilText(dueAt) : ''}`);
-      return json(res, 200, task);
+      console.log(`+ ${task.id} → ${task.agent}: ${task.title}${task.team ? ' (team)' : ''}${dueAt ? ' · scheduled ' + untilText(dueAt) : ''}`);
+      json(res, 200, task);
+      if (managed && !dueAt) startManualTask(task).catch(e => console.warn('manager dispatch:', e.message));
+      return;
     }
     const m = url.pathname.match(/^\/api\/tasks\/([^/]+)(?:\/(run|revise|approve|reject))?$/);
     if (m && req.method === 'POST' && (m[2] === 'approve' || m[2] === 'reject')) { // D1: the owner's tick on a routine's draft
+      const { feedback } = m[2] === 'reject' ? await body(req) : {};
       const task = load().find(t => t.id === m[1]);
       if (!task) return json(res, 404, { error: 'no such task' });
       if (task.state !== 'waiting') return json(res, 400, { error: 'this task is not waiting for your OK' });
-      const { feedback } = m[2] === 'reject' ? await body(req) : {};
+      task.state = 'doing'; persist(task);
       const note = String(feedback || '').trim();
       console.log(`${m[2] === 'approve' ? '✅' : '↩'} ${task.id} ${m[2] === 'approve' ? 'approved — ' + agentName(task.agent) + ' is sending' : 'sent back: ' + note.slice(0, 80)}`);
       enqueue(() => runServerTask(task.id, m[2] === 'approve' ? { approve: true } : { feedback: note || 'Not this. Rework it.' }))
@@ -525,20 +776,16 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true, id: task.id, state: 'doing' });
     }
     if (m && req.method === 'POST' && (m[2] === 'run' || m[2] === 'revise')) {
-      const list = load(); const task = list.find(t => t.id === m[1]);
-      if (!task) return json(res, 404, { error: 'no such task' });
       const { feedback } = m[2] === 'revise' ? await body(req) : {};
-      task.state = 'doing'; task.startedAt = Date.now(); save(list);
-      try {
-        const { result, read, tools, used, skills: sk, modelUsed, modelFrom, modelId: ran, effortUsed, effortFrom, team } = await run(task, feedback);
-        Object.assign(task, { state: 'done', doneAt: Date.now(), result, read, tools, used, skills: sk, error: false, modelUsed, modelFrom, modelId: ran, effortUsed, effortFrom, ...(team ? { team } : {}) });
-        task.note = writeNote(task);
-        await rebuildGraph();
-      } catch (e) {
-        Object.assign(task, { state: 'done', doneAt: Date.now(), result: 'Could not complete this task: ' + e.message, error: true });
+      const task = load().find(t => t.id === m[1]);
+      if (!task) return json(res, 404, { error: 'no such task' });
+      if (inFlight.has(task.id)) {
+        if (m[2] === 'revise') return json(res, 409, { error: 'This task is still running' });
+        return json(res, 200, await inFlight.get(task.id));
       }
-      const l2 = load(); const i = l2.findIndex(t => t.id === task.id); if (i >= 0) l2[i] = task; save(l2);
-      console.log(`${task.error ? '✗' : '✓'} ${task.id} ${task.error ? 'failed' : 'done'} (${task.result.length} chars${task.tools?.length ? ', tools: ' + task.tools.join(' ') : ''}${task.note ? ', note: ' + task.note : ''})`);
+      if (m[2] === 'run' && ['done', 'failed'].includes(task.state)) return json(res, 200, task);
+      if (task.state === 'waiting' || task.state === 'scheduled' || (m[2] === 'run' && (task.routine || task.dueAt))) return json(res, 409, { error: 'Use the scheduled task or approval controls' });
+      await startManualTask(task, feedback);
       json(res, 200, task);
       if (feedback && !task.error) { // learn from the correction, after the reply is out the door
         const a = AGENTS.find(x => x.id === task.agent);
@@ -568,16 +815,16 @@ const server = http.createServer(async (req, res) => {
     json(res, 404, { error: 'not found' });
   } catch (e) { console.error(e); json(res, 500, { error: e.message }); }
 });
-server.listen(cfg.port, () => {
+server.listen(cfg.port, '127.0.0.1', () => {
   console.log(`Agents Office ${version} → http://localhost:${cfg.port}`);
-  console.log(`  business: ${cfg.name}   brain: ${BRAIN} (${graph.notes} notes, ${graph.links.length} links)   claude: ${backend} · ${modelName(cfg.model)}${cfg.effort ? ' · effort ' + cfg.effort : ''} by default (routing on Sonnet)`);
-  getUsage(true).then(u => console.log(u.source === 'claude' ? `  usage: session ${u.session?.percent ?? '—'}% · week ${u.week?.percent ?? '—'}% (your Claude plan, as Claude Code shows it)` : `  usage: Claude's gauge unavailable (${u.reason}) — showing the office's own count`)).catch(() => {});
+  console.log(`  business: ${cfg.name}   brain: ${BRAIN} (${graph.notes} notes, ${graph.links.length} links)   backend: ${backend} · ${modelName(cfg.model)}${cfg.effort ? ' · effort ' + cfg.effort : ''} by default`);
+  if (!codex) getUsage(true).then(u => console.log(u.source === 'claude' ? `  usage: session ${u.session?.percent ?? '—'}% · week ${u.week?.percent ?? '—'}% (your Claude plan, as Claude Code shows it)` : `  usage: Claude's gauge unavailable (${u.reason}) — showing the office's own count`)).catch(() => {});
   console.log(`  tasks: ${FILE}   notes the agents write: ${NOTES_DIR}`);
   const rl = loadRoutines(); const nx = rl.filter(r => !r.paused && r.nextAt).sort((a, b) => a.nextAt - b.nextAt)[0];
   console.log(`  routines: ${rl.length} loaded${rl.some(r => r.paused) ? ' (' + rl.filter(r => r.paused).length + ' paused)' : ''}${nx ? ' · next ' + untilText(nx.nextAt) + ' ' + nx.title.toUpperCase() + ' (' + nx.agent + ')' : ''} · ${rlist.path}`);
   setInterval(tickRoutines, 20000); tickRoutines(); // the clock: every 20 s; the first tick catches up anything missed while the office was off (once, marked LATE)
-  console.log(`  agents: 35 (${roster.customised} customised${roster.briefed ? ', ' + roster.briefed + ' briefed' : ''}${roster.files.length ? ' via ' + roster.files.join(' + ') : ''})   tools: ${backend === 'claude-cli' ? 'connected MCP servers' + (cfg.tools?.web === false ? '' : ' + web') + (mcp.browserOn() ? ' + the owner\'s Chrome (' + (mcp.browserState().installed ? 'extension paired' + (mcp.browserState().device ? ': ' + mcp.browserState().device : '') : 'extension NOT paired — run `claude --chrome` once') + ')' : '') : 'none on the API backend'}`);
-  console.log(`  teams: ${TEAMS.enabled ? 'on — TEAM in the bar or "as a team" in the sentence; the lead splits it across up to ' + TEAMS.max + ' desks' : 'off (teams.enabled in office.config.json)'}`);
+  console.log(`  agents: 35 (${roster.customised} customised${roster.briefed ? ', ' + roster.briefed + ' briefed' : ''}${roster.files.length ? ' via ' + roster.files.join(' + ') : ''})   tools: ${backend === 'claude-cli' ? 'connected MCP servers' + (cfg.tools?.web === false ? '' : ' + web') + (mcp.browserOn() ? ' + the owner\'s Chrome (' + (mcp.browserState().installed ? 'extension paired' + (mcp.browserState().device ? ': ' + mcp.browserState().device : '') : 'extension NOT paired — run `claude --chrome` once') + ')' : '') : codex ? 'Codex app connectors' : 'none on the API backend'}`);
+  console.log(`  Office Manager: ${TEAMS.enabled ? 'assigns up to ' + TEAMS.max + ' specialists across departments' : 'assigns one specialist per task'}`);
   const sk = skills.summary(); const setup = setupMap(); const notYet = DEPT_KEYS.filter(k => !setup[k]);
   console.log(`  skills: ${sk.count} (${sk.shipped} shipped in skills/, ${sk.brain} in ${path.join(NOTES_DIR, 'skills')})${sk.problems.length ? '   ⚠ ' + sk.problems.length + ' problem' + (sk.problems.length > 1 ? 's' : '') + ' — see npm run check' : ''}`);
   console.log(`  set up: ${notYet.length === DEPT_KEYS.length ? 'no department yet — open a lead\'s chat and say "set up"' : notYet.length ? DEPT_KEYS.length - notYet.length + ' of 6 departments (not yet: ' + notYet.map(k => DEPTS[k].name).join(', ') + ')' : 'all six departments'}   lessons: ${learn.dir(BRAIN)}`);

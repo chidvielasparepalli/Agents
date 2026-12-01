@@ -5,6 +5,7 @@
 // loop the Beta was built against: change something, run it, fix what is red, repeat.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import assert from 'node:assert/strict';
 import path from 'node:path';
 import { loadConfig, ROOT } from './config.mjs';
 
@@ -19,7 +20,7 @@ const sh = (cmd, args, opts = {}) => new Promise((resolve, reject) => {
   p.on('error', reject);
 });
 const cfg = loadConfig();
-const LIVE = process.env.CHECK_LIVE === '1';
+const LIVE = process.env.CHECK_LIVE === '1' || process.argv.includes('--live');
 
 /* ---------- 1. build ---------- */
 await step('build: braingraph + bundle', async () => {
@@ -29,14 +30,67 @@ await step('build: braingraph + bundle', async () => {
   if (!/AGENTS OFFICE/.test(html)) throw new Error('shell missing');
   return out.trim().split('\n').pop();
 });
-await step('build: graph has linked notes', async () => {
-  const { BRAIN } = await import('./src/braingraph.js?' + Date.now());
-  if (!BRAIN.nodes.length || !BRAIN.links.length) throw new Error('empty graph');
-  if (!BRAIN.floor || BRAIN.floor.length < Math.min(90, BRAIN.nodes.length)) throw new Error('floor layout missing');
-  return `${BRAIN.notes} notes · ${BRAIN.nodes.length} linked · ${BRAIN.links.length} links`;
+await step('build: bundle excludes private notes', async () => {
+  const { BRAIN } = await import('./src/braingraph.js');
+  assert.deepEqual(BRAIN.nodes, []);
 });
 
 /* ---------- 1b. the roster + the connector parser ---------- */
+await step('routing: match work across all six departments and respect a directed chat', async () => {
+  const { AGENTS } = await import('./src/data.js');
+  const { matchAgent } = await import('./src/routing.js');
+  const cases = [
+    ['Triage the inbox', 'elead'], ['Qualify inbound leads', 'ilm'],
+    ['Cut a teaser reel', 'vid'], ['Check the contract terms', 'legal'],
+    ['List overdue invoices', 'invo'], ['Prepare the onboarding checklist', 'ona'],
+  ];
+  for (const [request, expected] of cases) {
+    const { agent } = matchAgent(request, AGENTS);
+    if (agent.id !== expected) throw new Error(request + ' went to ' + agent.id);
+  }
+  const sales = AGENTS.filter(a => a.dept === 'sales');
+  if (matchAgent('Triage the inbox', sales).agent.id !== 'lexi') throw new Error('Escaped the directed chat');
+  return 'one request per department';
+});
+await step('manager: validates named assignments and passes completed work to dependent desks', async () => {
+  const assert = (await import('node:assert/strict')).default;
+  const { readDispatch, planRequest, assembleSections } = await import('./manager.mjs');
+  const { workPlan } = await import('./teams.mjs');
+  const seats = [{ id: 'invo', department: 'fin' }, { id: 'cmail', department: 'emails' }];
+  const first = { agent: 'invo', title: 'Review invoices', text: 'Find overdue invoices.', after: [] };
+  const second = { agent: 'cmail', title: 'Draft the reminder', text: 'Use the invoice findings.', after: ['invo'] };
+  const answer = pieces => JSON.stringify({ agent: 'invo', pieces });
+  const parse = pieces => readDispatch(answer(pieces), { seats, max: 2 });
+  assert.deepEqual(parse([]).pieces, []);
+  assert.throws(() => parse([first, first]));
+  assert.throws(() => parse([first, { ...second, agent: 'unknown' }]));
+  assert.throws(() => parse([{ ...first, after: ['cmail'] }, second]));
+  assert.throws(() => readDispatch(answer([first, second]), { seats, max: 1 }));
+  let calls = 0;
+  const plan = await planRequest({ business: 'Test', text: 'Prepare reminders from invoice findings', seats, rosterText: '', max: 2,
+    ask: async () => ++calls === 1 ? answer([first, first]) : answer([first, second]) });
+  assert.equal(calls, 2);
+  assert.deepEqual(plan.pieces.map(p => p.dept), ['fin', 'emails']);
+  await workPlan(plan.pieces, 2, async (p, inputs) => {
+    if (p.agent === 'invo') p.result = 'Invoice reference 42';
+    else { assert.equal(inputs[0].result, 'Invoice reference 42'); p.result = 'Reminder for reference 42'; }
+    p.state = 'done';
+  });
+  await workPlan(plan.pieces, 2, () => { throw new Error('Completed work ran again'); });
+  const report = assembleSections({ title: 'Weekly review', team: plan }, id => id.toUpperCase());
+  assert.match(report, /INVO\nInvoice reference 42/);
+  assert.match(report, /CMAIL\nReminder for reference 42/);
+  const timedOut = await planRequest({ business: 'Test', text: 'Review overdue invoices. Also draft a client email.', seats, max: 2, rosterText: '',
+    ask: async () => { throw new Error('Codex exceeded the task timeout'); } });
+  assert.equal(timedOut.routedByRoster, true);
+  assert.deepEqual(timedOut.pieces.map(p => p.agent), ['invo', 'cmail']);
+  const { loadRoster } = await import('./roster.mjs');
+  const demo = await planRequest({ business: 'Test', text: 'Use HyperFrames to lint this composition: <html><body><h1>Northgate kickoff</h1></body></html>. Also draft a three-step overdue-invoice checklist.',
+    seats: loadRoster().agents, max: 4, rosterText: '', ask: async () => { throw new Error('task timeout'); } });
+  assert.deepEqual(demo.pieces.map(p => p.agent), ['vid', 'invo']);
+  assert.doesNotMatch(demo.title, /<|>/);
+  return 'invalid, duplicate and cyclic plans rejected; finance output passed to email specialist';
+});
 await step('roster: office.agents.json validates', async () => {
   const { loadRoster } = await import('./roster.mjs');
   const r = loadRoster();
@@ -263,6 +317,22 @@ await step('teams: a team routine is kept and moved to the department lead', asy
   if (w.routine.team !== undefined || w.routine.agent !== 'piper') throw new Error('a plain routine changed');
   return 'team:true → lexi (the Sales lead) · plain routine untouched';
 });
+await step('manager: a recurring cross-department assignment survives a save and reload', async () => {
+  const { mkdtempSync, rmSync } = fs;
+  const { tmpdir } = await import('node:os');
+  const { validate, load, save } = await import('./routines.mjs');
+  const { loadRoster } = await import('./roster.mjs');
+  const agents = loadRoster().agents;
+  const brain = mkdtempSync(path.join(tmpdir(), 'office-manager-routine-'));
+  try {
+    const v = validate({ id: 'review', agent: 'invo', dept: 'fin', assignedBy: 'office-manager', text: 'Review billing and draft the reminder', when: { kind: 'daily', at: '09:00' },
+      pieces: [{ agent: 'invo', title: 'Billing', text: 'Review billing', after: [] }, { agent: 'cmail', title: 'Reminder', text: 'Draft the reminder', after: ['invo'] }] }, agents);
+    if (v.problems.length) throw new Error(v.problems.join(', '));
+    save(brain, [v.routine]); const [row] = load(brain, agents).routines;
+    if (row.assignedBy !== 'office-manager' || row.pieces[1].dept !== 'emails' || row.pieces[1].after[0] !== 'invo') throw new Error('Lost the scheduled handoff');
+    return 'Finance findings → Emails draft';
+  } finally { rmSync(brain, { recursive: true, force: true }); }
+});
 await step('browser: tools.browser puts --chrome and the Chrome server in the agents\' hands; off means --no-chrome', async () => {
   const m = await import('./mcp.mjs');
   if (m.toolId('claude-in-chrome') !== 'claude-in-chrome' || m.toolId('claude.ai Gmail') !== 'claude_ai_Gmail') throw new Error('toolId');
@@ -301,6 +371,91 @@ await step('config: browser and teams default on, max 4', async () => {
 });
 
 /* ---------- 2. offline smoke (Playwright) ---------- */
+await step('apps: route fresh profiles to hosted sign-in and preserve configured accounts', async () => {
+  const { useHostedDefault, remoteFlags } = await import('./codex-office.mjs');
+  const { loginError } = await import('./app-connections.mjs');
+  const row = { enabled: true, auth_status: 'not_logged_in' };
+  for (const id of ['canva', 'meta', 'xero']) {
+    assert.ok(useHostedDefault(id, row, false, {}));
+    assert.equal(useHostedDefault(id, row, true, {}), false);
+    assert.equal(useHostedDefault(id, { ...row, auth_status: 'o_auth' }, false, {}), false);
+    assert.equal(useHostedDefault(id, { ...row, enabled: false }, false, {}), false);
+    assert.equal(useHostedDefault(id, row, false, { ['AO_' + id.toUpperCase() + '_TOKEN']: 'direct' }), false);
+    assert.equal(useHostedDefault(id, row, false, { ['AO_' + id.toUpperCase() + '_CLIENT_ID']: 'direct' }), false);
+    assert.ok(remoteFlags(id, true).every(flag => !/bearer_token|oauth_client/.test(flag)));
+  }
+  assert.equal(useHostedDefault('notion', row, false, {}), false);
+  assert.equal(loginError(new Error('Registration failed: error sending request'), { name: 'Gmail' }).state, 'failed');
+  assert.match(loginError(new Error('Registration failed: HTTP 429'), { name: 'Gmail' }).message, /limiting/);
+});
+await step('apps: verify mailbox, ad account and organisation access before enabling tools', async () => {
+  const { accountProbe, accountAccessible } = await import('./connected-account.mjs');
+  const cases = [
+    ['gmail', 'email_labels', { labels: [{ name: 'INBOX' }] }],
+    ['meta', 'mcp_meta_ads_get_ad_accounts', { data: [{ id: 'act_123' }] }],
+    ['xero', 'list-organisations', { organisations: [{ organisation_id: 'demo-org' }] }],
+  ];
+  for (const [id, name, record] of cases) {
+    const probe = accountProbe(id, [name]);
+    assert.equal(probe.tool, name);
+    assert.ok(accountAccessible(id, probe, { structuredContent: record }));
+    assert.equal(accountAccessible(id, probe, { isError: true, structuredContent: record }), false);
+    assert.equal(accountAccessible(id, probe, { content: [{ type: 'text', text: 'Choose an account' }] }), false);
+    assert.equal(accountAccessible(id, probe, { structuredContent: { tools: [name] } }), false);
+  }
+});
+
+await step('apps: Gmail exposes label reads as read-only to headless Codex', async () => {
+  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+  const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
+  const client = new Client({ name: 'office-check', version: '1' });
+  try {
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [path.join(ROOT, 'mcp-servers', 'composio-gmail.mjs')] }));
+    const { tools } = await client.listTools();
+    assert.equal(tools.find(t => t.name === 'email_labels')?.annotations?.readOnlyHint, true);
+    assert.equal(tools.find(t => t.name === 'send_message')?.annotations?.readOnlyHint, false);
+  } finally { await client.close(); }
+});
+
+await step('Gmail: require a send receipt and prevent duplicate submissions', async () => {
+  const { deliverMail, directMailRecipient, quotedMail } = await import('./gmail-delivery.mjs');
+  const to = 'client@example.invalid';
+  const text = 'send a hi email to ' + to;
+  assert.equal(directMailRecipient(text), to);
+  assert.deepEqual(quotedMail('send a "Hey!" message to the email ' + to), { action: 'send', subject: 'Hey!', body: 'Hey!' });
+  assert.equal(quotedMail('send a "Hey!" message to the email ' + to + ' after approval'), null);
+  assert.equal(directMailRecipient('Draft an email to ' + to), null);
+  assert.equal(directMailRecipient(text + ' and copy second@example.invalid'), null);
+  const task = { text, mail: { to, subject: 'Hi', body: 'Hi!' } };
+  let calls = 0;
+  const send = async args => { assert.equal(args.recipient_email, to); calls++; return { id: 'provider-id' }; };
+  await deliverMail(task, send, () => {});
+  await deliverMail(task, send, () => {});
+  assert.equal(calls, 1);
+  assert.equal(task.mail.messageId, 'provider-id');
+  const uncertain = { text, mail: { to, subject: 'Hi', body: 'Hi!' } };
+  await assert.rejects(deliverMail(uncertain, async () => ({}), () => {}), /no message ID/);
+  await assert.rejects(deliverMail(uncertain, send, () => {}), /already attempted/);
+  assert.equal(calls, 1);
+});
+
+await step('apps: verify provider actions before completion', async () => {
+  const { planAppWork, verifyAppWork, scopedApprovals, providerEvidence } = await import('./app-work.mjs');
+  const row = { id: 'notion', name: 'Notion', status: 'connected', tools: ['create-page', 'search'] };
+  const step = { app: row.id, action: 'Save a page', tools: ['create-page'], confirms: ['create-page'] };
+  const planner = async () => JSON.stringify({ steps: [step] });
+  await assert.rejects(planAppWork(planner, [{ ...row, status: 'needs-auth' }], 'save a page', null, false), /Connect Notion/);
+  await assert.rejects(planAppWork(planner, [row], 'save a page', null, true), /no available tool/);
+  const plan = await planAppWork(planner, [row], 'save a page', null, false);
+  assert.equal(scopedApprovals(plan, false).length, 1);
+  assert.deepEqual(scopedApprovals(plan, true), []);
+  const item = { type: 'mcp_tool_call', status: 'completed', server: 'notion', tool: 'create-page' };
+  assert.equal(providerEvidence({ ...item, result: { structured_content: { successful: false } } }), null);
+  const receipt = providerEvidence({ ...item, result: { content: [{ type: 'text', text: '{"id":"page-1"}' }] } });
+  const verifier = async () => JSON.stringify({ complete: true, reason: '' });
+  await assert.rejects(verifyAppWork(verifier, plan, [{ ...receipt, tool: 'search' }], 'Saved', ''), /did not confirm/);
+  await verifyAppWork(verifier, plan, [receipt], 'Saved page-1', 'save a page');
+});
 let chromium = null;
 try { ({ chromium } = await import('playwright')); } catch { try { ({ chromium } = await import('playwright-core')); } catch {} }
 if (!chromium) bad('smoke: playwright', 'not installed — npm i -D playwright-core (uses your Chrome)');
@@ -309,116 +464,33 @@ else {
   try {
     try { browser = await chromium.launch({ args: ['--enable-unsafe-swiftshader', '--use-angle=swiftshader'] }); }
     catch { browser = await chromium.launch({ channel: 'chrome', args: ['--enable-unsafe-swiftshader', '--use-angle=swiftshader'] }); }
+    await step('apps: connect the selected provider account and glow on repeat click', async () => {
+      const { checkAppLogin } = await import('./scripts/check-app-login.mjs');
+      return checkAppLogin(browser);
+    });
     const page = await browser.newPage({ viewport: { width: 1512, height: 900 } });
     const errors = []; page.on('pageerror', e => errors.push(e.message)); page.on('console', m => { if (m.type() === 'error') errors.push(m.text().slice(0, 120)); });
-    await page.goto('file://' + path.join(ROOT, 'dist', 'command-centre-v2.html') + '?s=check'); await page.waitForTimeout(3000);
+    await page.route('http://office.test/**', route => {
+      const pathname = new URL(route.request().url()).pathname;
+      if (pathname === '/') return route.fulfill({ contentType: 'text/html', body: fs.readFileSync(path.join(ROOT, 'dist', 'command-centre-v2.html')) });
+      const fixture = { '/api/health': { ok: true, backend: 'codex-sdk', models: ['codex'], name: 'Test office' }, '/api/tasks': [], '/api/routines': { routines: [] }, '/api/brain': { notes: 0, nodes: [], links: [], floor: [] }, '/api/mcp': { servers: [] } };
+      return route.fulfill({ json: fixture[pathname] || {} });
+    });
+    await page.goto('http://office.test/'); await page.waitForTimeout(3000);
     await step('smoke: loads without page errors', async () => { if (errors.length) throw new Error(errors[0]); });
     await step('smoke: 35 agents at their desks', async () => { const n = await page.evaluate(() => Object.keys(window.CC.R).length); if (n !== 35) throw new Error('agents: ' + n); return n + ' agents'; });
     await step('smoke: six department cards + the Brain tag', async () => {
       const t = await page.evaluate(() => [...document.querySelectorAll('.badge .b-name')].map(e => e.textContent.trim()));
       for (const k of ['EMAILS', 'SALES', 'MARKETING', 'OPERATIONS', 'FINANCE', 'DELIVERY', 'THE BRAIN']) if (!t.some(x => x.startsWith(k))) throw new Error('missing card ' + k);
     });
-    await step('smoke: task panel has rows and counts', async () => {
-      const n = await page.evaluate(() => document.querySelectorAll('.tp-row').length); if (n < 10) throw new Error('rows: ' + n);
-      const chips = await page.evaluate(() => document.querySelectorAll('.tp-chip').length); if (chips !== 6) throw new Error('chips: ' + chips);
-      return n + ' rows';
-    });
-    await step('smoke: command bar adds a task in demo mode', async () => {
-      await page.click('.tp-dd'); await page.click('.tp-menu button[data-k="marketing"]');
-      await page.fill('.tp-in', 'cut a 15 second teaser from the demo reel'); await page.keyboard.press('Enter'); await page.waitForTimeout(600);
-      const hint = await page.evaluate(() => document.querySelector('.tp-hint').textContent); if (!/Added/.test(hint)) throw new Error('hint: ' + hint);
-      const row = await page.evaluate(() => [...document.querySelectorAll('.tp-row .tp-t')].some(e => /teaser/i.test(e.textContent))); if (!row) throw new Error('row not in the feed');
-      return hint.trim().slice(0, 60);
-    });
-    await step('smoke: TEAM in the bar → the lead + piece cards on the desks (demo)', async () => { // V3.2 (16 Sep)
-      await page.waitForTimeout(2800); // the previous step's hint timer (2.6 s) would wipe our "Added" line mid-read
-      await page.click('.tp-dd'); await page.click('.tp-menu button[data-k="sales"]');
-      await page.fill('.tp-in', 'as a team, plan the spring outreach push');
-      await page.evaluate(() => document.querySelector('.tp-in').dispatchEvent(new Event('input', { bubbles: true })));
-      const pre = await page.evaluate(() => document.querySelector('.tp-hint').textContent); if (!/Team · SALES LEAD/.test(pre)) throw new Error('hint before Add: ' + pre);
-      await page.keyboard.press('Enter'); await page.waitForTimeout(700);
-      const hint = await page.evaluate(() => document.querySelector('.tp-hint').textContent); if (!/Added — SALES LEAD has it with/.test(hint)) throw new Error('hint: ' + hint);
-      const n = await page.evaluate(() => ({ lead: [...document.querySelectorAll('.tp-row .tp-t')].filter(e => /⚑ As a team, plan the spring/.test(e.textContent)).length, pieces: document.querySelectorAll('.tp-row.piece').length, chip: [...document.querySelectorAll('.tp-team-chip')].map(e => e.textContent) }));
-      if (n.lead !== 1 || n.pieces < 2 || !n.chip.some(c => /^TEAM [34]$/.test(c)) || !n.chip.includes('PIECE')) throw new Error(JSON.stringify(n));
-      await page.fill('.tp-in', 'draft the renewal email'); await page.evaluate(() => document.querySelector('.tp-in').dispatchEvent(new Event('input', { bubbles: true })));
-      const plain = await page.evaluate(() => document.querySelector('.tp-hint').textContent); if (/Team ·/.test(plain)) throw new Error('a plain sentence still reads as a team: ' + plain);
-      await page.click('.tp-team'); const on = await page.evaluate(() => document.querySelector('.tp-hint').textContent); if (!/Team · SALES LEAD/.test(on)) throw new Error('the TEAM toggle did not take: ' + on);
-      await page.click('.tp-team'); await page.fill('.tp-in', '');
-      return `${hint.trim().slice(0, 70)} · ${n.pieces} piece cards · chips ${[...new Set(n.chip)].join(' ')}`;
-    });
-    await step('smoke: a routine typed in the bar lands in SCHEDULED (demo)', async () => {
-      await page.click('.tp-dd'); await page.click('.tp-menu button[data-k="emails"]');
-      await page.fill('.tp-in', 'every weekday at 8am, triage the inbox and tell me what needs me');
-      await page.evaluate(() => document.querySelector('.tp-in').dispatchEvent(new Event('input', { bubbles: true })));
-      await page.waitForFunction(() => /Routine/.test(document.querySelector('.tp-hint').textContent), null, { timeout: 5000 }).catch(() => {});
-      const pre = await page.evaluate(() => document.querySelector('.tp-hint').textContent); if (!/Routine/.test(pre) || !/every weekday · 08:00/.test(pre)) throw new Error('hint before Add: ' + pre);
-      await page.keyboard.press('Enter');
-      await page.waitForFunction(() => /Routine set|couldn/.test(document.querySelector('.tp-hint').textContent), null, { timeout: 5000 }).catch(() => {});
-      const hint = await page.evaluate(() => document.querySelector('.tp-hint').textContent); if (!/Routine set/.test(hint)) throw new Error('hint: ' + hint);
-      await page.waitForTimeout(400);
-      const n = await page.evaluate(() => window.CC.routines().length); if (n !== 1) throw new Error('routines: ' + n);
-      const row = await page.evaluate(() => [...document.querySelectorAll('.tp-row.sched .tp-t')].some(e => /triage the inbox/i.test(e.textContent))); if (!row) throw new Error('no SCHEDULED row');
-      const strip = await page.evaluate(() => { const e = document.querySelector('.tp-next'); return e.hidden ? '' : e.textContent; }); if (!/NEXT/.test(strip) || !/triage/i.test(strip)) throw new Error('next-up strip: ' + strip);
-      await page.keyboard.press('b'); await page.waitForTimeout(600);
-      const col = await page.evaluate(() => [...document.querySelectorAll('#board .lh')].map(e => e.textContent)); if (col[1] !== 'SCHEDULED') throw new Error('board columns: ' + col.join(','));
-      const card = await page.evaluate(() => document.querySelectorAll('#board .tk.sched').length); if (!card) throw new Error('no SCHEDULED card on the board');
-      await page.keyboard.press('Escape'); await page.waitForTimeout(400);
-      await page.evaluate(() => window.CC.tasks.rtAct(window.CC.routines()[0].id, 'run')); await page.waitForTimeout(500);
-      const fired = await page.evaluate(() => window.CC.tasks.tasks.some(t => t.routine && /triage the inbox/i.test(t.title))); if (!fired) throw new Error('RUN NOW did not make a task');
-      await page.click('.tp-dd'); await page.click('.tp-menu button[data-k="marketing"]');
-      await page.fill('.tp-in', 'every day at 9am post the reel'); await page.keyboard.press('Enter'); await page.waitForTimeout(400);
-      const no = await page.evaluate(() => document.querySelector('.tp-hint').textContent); if (!/later release/.test(no)) throw new Error('marketing not refused: ' + no);
-      const still = await page.evaluate(() => window.CC.routines().length); if (still !== 1) throw new Error('a refused routine was added');
-      const opts = await page.evaluate(() => [...document.querySelectorAll('.tp-model option')].map(o => o.value).join(',') + '|' + document.querySelector('.tp-model').value); if (opts !== 'sonnet,opus,fable|sonnet') throw new Error('model menu: ' + opts);
-      const eff = await page.evaluate(() => [...document.querySelectorAll('.tp-effort option')].map(o => o.value).join(',') + '|' + document.querySelector('.tp-effort').value); if (eff !== ',low,medium,high,xhigh,max|') throw new Error('effort menu: ' + eff);
-      // V3.7: the box grows with the text, and the big editor mirrors it both ways
-      await page.fill('.tp-in', 'line one\nline two\nline three'); await page.evaluate(() => document.querySelector('.tp-in').dispatchEvent(new Event('input', { bubbles: true }))); await page.waitForTimeout(200);
-      const grown = await page.evaluate(() => document.querySelector('.tp-in').offsetHeight); if (grown < 50) throw new Error('box did not grow: ' + grown + 'px');
-      await page.click('.tp-big-btn'); await page.waitForTimeout(300);
-      const bigOn = await page.evaluate(() => document.getElementById('tpBig').classList.contains('on') && document.querySelector('.tb-in').value === document.querySelector('.tp-in').value && document.querySelector('.tb-dept').textContent === 'MARKETING'); if (!bigOn) throw new Error('big editor did not open with the text');
-      await page.type('.tb-in', ' and more'); await page.waitForTimeout(200);
-      const back = await page.evaluate(() => document.querySelector('.tp-in').value.endsWith(' and more') && /MARKETING LEAD|Goes to|Probably/.test(document.querySelector('.tb-hint').textContent)); if (!back) throw new Error('big editor did not mirror back');
-      await page.keyboard.press('Escape'); await page.waitForTimeout(200);
-      const bigOff = await page.evaluate(() => !document.getElementById('tpBig').classList.contains('on')); if (!bigOff) throw new Error('Esc did not close the big editor');
-      await page.fill('.tp-in', ''); await page.evaluate(() => document.querySelector('.tp-in').dispatchEvent(new Event('input', { bubbles: true }))); await page.evaluate(() => document.querySelector('.tp-in').blur()); await page.click('.tp-chip[data-f="all"]'); // hand the keys back, feed back to All
-      const rest = await page.evaluate(() => document.querySelector('.tp-in').offsetHeight); if (rest > 34) throw new Error('box did not shrink back: ' + rest + 'px');
-      return 'hint says the schedule · SCHEDULED row + next-up strip + board column · RUN NOW fires · marketing refused · box grows + big editor mirrors';
-    });
-    await step('smoke: the CALENDAR button and P open the calendar — routines on their days, a task scheduled for a date, a routine from a date (demo)', async () => { // V3.2.1
-      await page.click('#topCal'); await page.waitForTimeout(500); // the top-bar button opens it…
-      if (!await page.$eval('#calOv', e => e.classList.contains('on'))) throw new Error('the CALENDAR button did not open the calendar');
-      await page.keyboard.press('Escape'); await page.waitForTimeout(400);
-      await page.keyboard.press('p'); await page.waitForTimeout(600); // …and so does P
-      if (!await page.$eval('#calOv', e => e.classList.contains('on'))) throw new Error('P did not open the calendar');
-      const cells = await page.$$eval('.cv-day', e => e.length); if (cells !== 35 && cells !== 42) throw new Error('month cells: ' + cells);
-      if (!await page.$('.cv-day.today')) throw new Error('no today cell');
-      const rt = await page.$$eval('.cv-ev.routine', e => e.length); if (rt < 3) throw new Error('routine occurrences on the grid: ' + rt);
-      const rail = await page.$eval('#cvRtN', e => +e.textContent); if (rail < 1) throw new Error('rail empty');
-      // a task for a day next week (the second day after today on the grid)
-      const days = await page.$$eval('.cv-day', els => els.map(e => e.dataset.day)); const ti = days.indexOf(await page.$eval('.cv-day.today', e => e.dataset.day));
-      const target = days[Math.min(days.length - 1, ti + 2)];
-      await page.hover(`.cv-day[data-day="${target}"]`); await page.click(`.cv-day[data-day="${target}"] .cv-add`); await page.waitForTimeout(300);
-      await page.selectOption('.cv-dept', 'sales'); await page.fill('.cv-text', 'Call the three warm leads from the expo'); await page.click('.cv-go'); await page.waitForTimeout(500);
-      const sched = await page.$$eval('.cv-ev.sched', e => e.map(x => x.closest('.cv-day').dataset.day)); if (sched.length !== 1 || sched[0] !== target) throw new Error('scheduled card: ' + JSON.stringify(sched));
-      const panel = await page.evaluate(() => window.CC.tasks.tasks.filter(t => t.state === 'scheduled').length); if (panel !== 1) throw new Error('panel has ' + panel + ' scheduled');
-      // a routine from that date: REPEAT on, emails (routines are Emails/Accounting/Sales)
-      await page.hover(`.cv-day[data-day="${target}"]`); await page.click(`.cv-day[data-day="${target}"] .cv-add`); await page.waitForTimeout(300);
-      await page.selectOption('.cv-dept', 'emails'); await page.fill('.cv-text', 'Send the weekly client update'); await page.click('.cv-rep'); await page.waitForTimeout(200);
-      const hint = await page.$eval('.cv-hint', e => e.textContent); if (!/Routine ·/.test(hint) || !/first run/.test(hint)) throw new Error('routine hint: ' + hint);
-      await page.click('.cv-go'); await page.waitForTimeout(500);
-      const r = await page.evaluate(() => window.CC.tasks.routines.find(x => /weekly client update/i.test(x.title))); if (!r || r.when.start !== target) throw new Error('routine start: ' + JSON.stringify(r && r.when));
-      const before = await page.$$eval('.cv-ev.routine', (els, t) => els.filter(x => x.title.startsWith('Send the weekly client update') && x.closest('.cv-day').dataset.day < t).length, target); if (before) throw new Error('the routine shows before its start date');
-      // marketing is refused for routines, with the sentence
-      await page.hover(`.cv-day[data-day="${target}"]`); await page.click(`.cv-day[data-day="${target}"] .cv-add`); await page.waitForTimeout(200);
-      await page.selectOption('.cv-dept', 'marketing'); await page.click('.cv-rep'); await page.waitForTimeout(150);
-      const refused = await page.$eval('.cv-hint', e => e.textContent); const dis = await page.$eval('.cv-go', e => e.disabled); if (!/later release/.test(refused) || !dis) throw new Error('marketing routine not refused: ' + refused);
-      await page.keyboard.press('Escape'); await page.waitForTimeout(150); if (!await page.$eval('#cvPop', e => e.hidden)) throw new Error('Esc did not close the popover');
-      await page.click('.cv-seg button[data-v="week"]'); await page.waitForTimeout(300); const wk = await page.$$eval('.cv-day', e => e.length); if (wk !== 7) throw new Error('week cells: ' + wk);
-      await page.keyboard.press('Escape'); await page.waitForTimeout(300); if (await page.$eval('#calOv', e => e.classList.contains('on'))) throw new Error('Esc did not close the calendar');
-      return `${cells} cells · ${rt} routine runs on the grid · rail ${rail} · task scheduled for ${target} · routine starts ${target} (none before) · marketing refused · week view 7`;
+    await step('smoke: idle office shows only user tasks', async () => {
+      assert.equal(await page.locator('.tp-row').count(), 0);
+      await page.evaluate(() => window.CC.tasks.tick(performance.now() + 600000));
+      assert.equal(await page.locator('.tp-row').count(), 0);
+      assert.equal(await page.locator('.badge').getByText('EMAILS SENT').count(), 0);
     });
     await step('smoke: department focus opens the chat rail', async () => {
-      await page.keyboard.press('1'); await page.waitForTimeout(1800);
+      await page.keyboard.press('1'); await page.locator('#rail.open.agentOpen').waitFor({ timeout: 15000 });
       const cls = await page.evaluate(() => document.getElementById('rail').className); if (!/agentOpen/.test(cls) || !/open/.test(cls)) throw new Error('rail: ' + cls);
       const strip = await page.evaluate(() => document.querySelector('#topconn').className); if (!/focus/.test(strip)) throw new Error('top strip not centred');
       await page.keyboard.press('Escape'); await page.waitForTimeout(1200);
@@ -432,15 +504,10 @@ else {
     await step('smoke: G opens the Brain graph with notes', async () => {
       await page.keyboard.press('g'); await page.waitForTimeout(700);
       if (!(await page.evaluate(() => window.CC.brain.isOpen()))) throw new Error('graph did not open');
-      const n = await page.evaluate(() => window.CC.brain.nodes.length); if (n < 10) throw new Error('nodes: ' + n);
+      const n = await page.evaluate(() => window.CC.brain.nodes.length); assert.equal(n, 0);
       await page.keyboard.press('Escape'); await page.waitForTimeout(300);
       if (await page.evaluate(() => window.CC.brain.isOpen())) throw new Error('graph did not close');
       return n + ' notes';
-    });
-    await step('smoke: approval flow reaches the panel', async () => {
-      await page.evaluate(() => window.CC.requestApproval('ada'));
-      await page.waitForFunction(() => document.querySelectorAll('.tp-row.waiting').length > 0, null, { timeout: 4000 }).catch(() => {}); // the panel renders on the next frame; headless WebGL frames can be slow
-      const w = await page.evaluate(() => document.querySelectorAll('.tp-row.waiting').length); if (!w) throw new Error('no waiting row (ada: ' + (await page.evaluate(() => window.CC.R.ada.state)) + ')');
     });
     await step('smoke: no errors after the run', async () => { if (errors.length) throw new Error(errors[0]); });
   } catch (e) { bad('smoke: browser', e.message); }
@@ -457,18 +524,24 @@ else {
   const up = await (async () => { for (let i = 0; i < 40; i++) { try { const r = await fetch(base + '/api/health'); if (r.ok) return await r.json(); } catch {} await new Promise(r => setTimeout(r, 250)); } return null; })();
   if (!up) bad('server: starts', log.trim().split('\n').slice(-2).join(' | ') || 'no health response');
   else {
+    const isCodex = up.backend === 'codex-sdk';
     ok('server: starts', `${up.name} · ${up.backend} · brain ${up.notes} notes`);
     await step('server: serves the office', async () => { const r = await fetch(base + '/'); const t = await r.text(); if (!/AGENTS OFFICE/.test(t)) throw new Error('html missing'); });
-    await step('server: /api/brain has the live graph', async () => { const g = await (await fetch(base + '/api/brain')).json(); if (!g.nodes.length) throw new Error('empty'); return `${g.nodes.length} linked notes`; });
+    await step('server: /api/brain has the live graph', async () => { const g = await (await fetch(base + '/api/brain')).json(); assert.ok(Array.isArray(g.nodes) && Array.isArray(g.links)); return `${g.nodes.length} linked notes`; });
     await step('server: /api/mcp lists this machine\'s connectors', async () => {
       const m = await (await fetch(base + '/api/mcp')).json();
       if (!Array.isArray(m.servers)) throw new Error('no servers array');
+      if (isCodex) {
+        const { apps } = await import('./office-apps.mjs');
+        for (const id of Object.keys(apps)) if (!m.servers.some(s => s.id === id)) throw new Error('Missing app ' + id);
+        if (m.servers.some(s => s.status === 'connected' && !s.tools.length)) throw new Error('Connected server has no tools');
+      }
       const c = m.servers.filter(s => s.status === 'connected').length;
       return `${m.servers.length} servers · ${c} connected · agents get tools: ${m.tools ? 'yes' : 'no (API backend)'}${m.web ? ' + web' : ''}`;
     });
     await step('server: /api/health carries the roster', async () => { if (!Array.isArray(up.agents) || up.agents.length !== 35) throw new Error('agents: ' + (up.agents && up.agents.length)); if (!up.agents[0].does) throw new Error('no job description'); });
-    await step('server: the office default is Sonnet and /api/usage always answers', async () => {
-      if (up.model !== 'sonnet' || JSON.stringify(up.models) !== '["sonnet","opus","fable"]') throw new Error('health model: ' + up.model);
+    await step('server: the provider reports its models and usage', async () => {
+      if (up.model !== (isCodex ? 'codex' : 'sonnet') || JSON.stringify(up.models) !== (isCodex ? '["codex"]' : '["sonnet","opus","fable"]')) throw new Error('health model: ' + up.model);
       if (up.effort !== '' || JSON.stringify(up.efforts) !== '["low","medium","high","xhigh","max"]') throw new Error('health effort: ' + up.effort);
       const r = await fetch(base + '/api/usage'); if (r.status !== 200) throw new Error('status ' + r.status); const u = await r.json();
       if (!u.ok || !['claude', 'office'].includes(u.source)) throw new Error(JSON.stringify(u).slice(0, 120));
@@ -499,9 +572,10 @@ else {
       const m = await n.json(); if (n.status !== 400 || !m.noSchedule) throw new Error('no schedule not named: ' + JSON.stringify(m));
       return j.error;
     });
-    await step('server: /api/health says teams and the browser are on; the bar has the Chrome tile', async () => {
+    await step('server: teams and browser availability match the provider', async () => {
       if (!up.teams || up.teams.enabled !== true || up.teams.max !== 4) throw new Error('health.teams: ' + JSON.stringify(up.teams));
-      if (!up.browser || up.browser.on !== true) throw new Error('health.browser: ' + JSON.stringify(up.browser));
+      if (isCodex && up.browser?.on === false) return 'Codex uses its own connector catalog';
+      if (isCodex || !up.browser || up.browser.on !== true) throw new Error('health.browser: ' + JSON.stringify(up.browser));
       const m = await (await fetch(base + '/api/mcp')).json();
       const c = m.servers.find(s => s.id === 'claude-in-chrome'); if (!c || c.key !== 'chrome' || !Array.isArray(c.depts) || c.depts.length !== 6) throw new Error('chrome not in /api/mcp: ' + JSON.stringify(c));
       return `teams on (max ${up.teams.max}) · Chrome ${c.status}${up.browser.device ? ' · ' + up.browser.device : ''} · wired to every pod`;
@@ -513,11 +587,19 @@ else {
       if (b.status !== 400) throw new Error('bad time accepted');
       return j.error;
     });
-    await step('server: rejects an empty task', async () => { const r = await fetch(base + '/api/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"dept":"sales","text":""}' }); if (r.status !== 400) throw new Error('status ' + r.status); });
+    await step('server: rejects an invalid explicit department', async () => {
+      for (const endpoint of ['tasks', 'routines']) {
+        const r = await fetch(base + '/api/' + endpoint, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ dept: 'brain', text: 'Draft a checklist' }) });
+        if (r.status !== 400 || (await r.json()).error !== 'unknown department') throw new Error(endpoint + ' accepted an invalid scope');
+      }
+    });
+    await step('server: rejects an empty task', async () => { const r = await fetch(base + '/api/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"text":""}' }); if (r.status !== 400) throw new Error('status ' + r.status); });
     if (LIVE) {
-      await step('live: Claude routes a task', async () => {
-        const r = await fetch(base + '/api/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ dept: 'emails', text: 'reply to a client asking when their September report will arrive' }) });
-        if (!r.ok) throw new Error((await r.json()).error); const t = await r.json(); globalThis.__t = t; return `${t.agent} · ${t.title}`;
+      await step('live: the provider routes a task', async () => {
+        const r = await fetch(base + '/api/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: 'draft an email reply to a client asking when their September report will arrive' }) });
+        if (!r.ok) throw new Error((await r.json()).error); const t = await r.json();
+        if (t.dept !== 'emails' || !up.agents.some(a => a.id === t.agent && a.department === t.dept)) throw new Error('Incorrect automatic assignment: ' + t.dept + '/' + t.agent);
+        globalThis.__t = t; return `${t.agent} · ${t.title}`;
       });
       await step('live: the agent delivers and the note is saved', async () => {
         const t = globalThis.__t; if (!t) throw new Error('no task'); const r = await fetch(`${base}/api/tasks/${t.id}/run`, { method: 'POST' });
@@ -537,7 +619,7 @@ else {
           return `${task.agent} · ${task.title} · ${task.state}${task.state === 'waiting' ? ' for the OK' : ''} · ${task.result.length} chars`;
         } finally { await fetch(`${base}/api/routines/${id}`, { method: 'DELETE' }); }
       });
-      await step('live: a task set to Opus runs on Opus and says so', async () => {
+      if (!isCodex) await step('live: a task set to Opus runs on Opus and says so', async () => {
         const r = await fetch(base + '/api/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ dept: 'sales', text: 'one line: what should the next follow-up to a quiet lead say', model: 'opus' }) });
         if (!r.ok) throw new Error((await r.json()).error); const t = await r.json(); if (t.model !== 'opus') throw new Error('task.model ' + t.model);
         const d = await (await fetch(`${base}/api/tasks/${t.id}/run`, { method: 'POST' })).json(); if (d.error) throw new Error(d.result);
@@ -594,10 +676,9 @@ else {
           const mode = await page.evaluate(() => document.querySelector('.tp-mode').textContent); if (!/LIVE/.test(mode)) throw new Error('panel not live: ' + mode);
           const before = await page.evaluate(() => window.CC.brain.nodes.length);
           const known = await page.evaluate(() => window.CC.tasks.tasks.filter(t => t.live).map(t => t.id));
-          await page.click('.tp-dd'); await page.click('.tp-menu button[data-k="marketing"]');
           await page.fill('.tp-in', 'write three hook lines for a reel about why most businesses ignore their inbox'); await page.keyboard.press('Enter');
-          await page.waitForFunction(() => /Added|couldn/i.test(document.querySelector('.tp-hint').textContent), { timeout: 150000 });
-          const hint = await page.evaluate(() => document.querySelector('.tp-hint').textContent); if (!/Added/.test(hint)) throw new Error(hint);
+          await page.waitForFunction(() => /Assigned by Office Manager|couldn/i.test(document.querySelector('.tp-hint').textContent), null, { timeout: 150000 });
+          const hint = await page.evaluate(() => document.querySelector('.tp-hint').textContent); if (!/Assigned by Office Manager/.test(hint)) throw new Error(hint);
           const mine = await page.evaluate(k => window.CC.tasks.tasks.find(t => t.live && !k.includes(t.id))?.id, known); if (!mine) throw new Error('the new task is not in the panel');
           await page.waitForFunction(id => { const t = window.CC.tasks.tasks.find(x => x.id === id); return t && t.state === 'done'; }, mine, { timeout: 240000 });
           const done = await page.evaluate(id => { const t = window.CC.tasks.tasks.find(x => x.id === id); return { error: t.error, note: t.note, read: t.read }; }, mine);
@@ -612,7 +693,7 @@ else {
           return `${hint.trim().slice(0, 50)} · ${done.note}.md in the chat and in the graph · brain ${before} → ${after} notes`;
         } finally { await browser.close(); }
       });
-    } else ok('live: skipped', 'set CHECK_LIVE=1 to route one task and one chat through Claude');
+    } else ok('live: skipped', 'use npm run check:live for account-backed checks');
   }
   srv.kill();
 }

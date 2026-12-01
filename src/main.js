@@ -1,17 +1,15 @@
 // Agents Office v2 — Three.js isometric office with zoom-driven LOD
 // Far: clean pods + agent counts (Image 1 read). Near: diorama with 3D people + holo screens (Image 2 read).
 import * as THREE from 'three';
-import { TOKENS, DEPTS, DEPT_KEYS, AGENTS, LAYOUT, WORKLINES, APPROVAL_ASKS, APPROVAL_BY_AGENT } from './data.js';
-import { hasScreens, makeScreen } from './screens.js'; // live screens (14 Sep): no-op without window.SCREENS
-import { V1, FILE_GEN, STATS, KPIS, P, rnd, ri, person, money } from './v1data.js';
-import { PROFILE, profileRows, profileTickKpi, profileMockup, applyTopbar } from './profile.js';
+import { TOKENS, DEPTS, DEPT_KEYS, AGENTS, LAYOUT } from './data.js';
+import { applyTopbar } from './profile.js';
 import {
   PLINTH_H, mat, rbox, makePlinth, makeFloorTitle, makeDesk, makeChair,
   makePerson, posePerson, poseWork, makePlant, makeServerRack, makeMeetingTable, makeWalkway, makeWarnSprite,
 } from './builders.js';
 import { initMcp } from './mcp.js';
 import { loadConnectors } from './connectors.js';
-import { initTasks } from './tasks.js';
+import { initTasks, linkedResult } from './tasks.js';
 import { initBrain } from './brain.js';
 import { initHero, HERO } from './hero.js';
 if (HERO) document.body.classList.add('hero'); // the website hero: no Sahni.ai mark or licence line on top of the page that already carries them // sahni.ai/custom hero mode (16 Sep 2026): opt-in via window.HERO, no-op otherwise
@@ -126,7 +124,6 @@ const clickTargets = [];   // plinth meshes -> dept key
 const personTargets = [];  // person meshes -> agent id
 const R = {};              // runtime per agent
 const deptRT = {};         // runtime per dept
-const screenSets = [];
 
 for (const [key_, L] of Object.entries(LAYOUT)) {
   const dept = DEPTS[key_];
@@ -217,10 +214,9 @@ for (const a of AGENTS) {
   const station = new THREE.Group();
   station.position.copy(base);
   station.rotation.y = ANG;
-  const live = hasScreens() ? makeScreen(a.id, a.name) : null;
-  const { group: desk, screenSet } = makeDesk(dept.chip, live);
+  const { group: desk, screenSet } = makeDesk(dept.chip);
   station.add(desk);
-  screenSets.push({ screenSet, dept: a.dept, live });
+
   const chair = makeChair();
   chair.position.set(0, 0, 1.75);
   station.add(chair);
@@ -248,7 +244,7 @@ for (const a of AGENTS) {
     a, person, warn, pill, seat: person.position.clone(), seatRot: ANG + Math.PI,
     stand: person.position.clone().add(rot(new THREE.Vector3(1.5, 0, 0.15))),
     state: 'working', bob: Math.random() * 10, path: null, pathI: 0, speed: 9.5, ask: null,
-    v1: V1.find(x => x.id === a.id), feed: [],
+    v1: { role: a.name, tagline: '', chips: [] }, feed: [],
     station, desk, screenSet, // hero mode reaches the monitor and the desk through these
   };
 }
@@ -319,32 +315,8 @@ function tickDim(dt) {
 }
 
 /* ---------- department billboards — v1's exact agreed metric rows + amber approval row ---------- */
-const kv = id => KPIS.find(k => k.id === id).val;
-let brainNotes = brain.state.notes;
-const BB_ROWS = profileRows() || {
-  emails: [
-    ['EMAILS SENT', () => STATS.emailsSent],
-    ['REPLIES DRAFTED', () => STATS.drafts]],
-  delivery: [
-    ['REPORTS SENT', () => STATS.reports],
-    ['ON TRACK', () => STATS.onTrack + ' / ' + STATS.projects]],
-  sales: [
-    ['CALLS S·A·J', () => STATS.spencer + '·' + STATS.arwin + '·' + STATS.jack],
-    ['NEW MANAGERS', () => STATS.managers],
-    ['AUTO-ONBOARDED', () => STATS.autoOnb]],
-  marketing: [
-    ['NEW INSIGHTS', () => STATS.insMkt],
-    ['COST PER USER', () => '$' + Math.round(STATS.cpa)]],
-  ops: [
-    ['PROPOSALS MADE', () => Math.round(kv('proposals'))],
-    ['NEW INSIGHTS', () => STATS.insOps]],
-  fin: [
-    ['INVOICES ISSUED', () => Math.round(kv('invoices'))],
-    ['BILLS PAID', () => STATS.billsPaid]],
-  brain: [
-    ['NOTES INDEXED', () => brainNotes.toLocaleString('en-NZ')]],
-};
-if (PROFILE && !BB_ROWS.brain) BB_ROWS.brain = [['NOTES INDEXED', () => brainNotes.toLocaleString('en-NZ')]];
+const BB_ROWS = Object.fromEntries(DEPT_KEYS.map(k => [k, []]));
+BB_ROWS.brain = [['NOTES INDEXED', () => brain.state.notes]];
 for (const k of [...DEPT_KEYS, 'brain']) {
   const dept = DEPTS[k];
   const n = AGENTS.filter(a => a.dept === k).length;
@@ -508,7 +480,6 @@ addEventListener('keydown', (e) => {
   else if (e.key === '+' || e.key === '=') zoomStep(1.5);
   else if (e.key === '-' || e.key === '_') zoomStep(1 / 1.5);
   else if (e.key === '0') zoomOut();
-  else if (e.key === 'x' || e.key === 'X') { if (!meeting) planMeeting(performance.now()); }
   else if (e.key >= '1' && e.key <= '6') { // jump straight to a department
     const dept = ['marketing', 'emails', 'sales', 'ops', 'fin', 'delivery'][+e.key - 1];
     if (focused !== dept) enterFocus(dept);
@@ -521,7 +492,6 @@ addEventListener('keydown', (e) => {
   }
   else if (e.key === 'v' || e.key === 'V') setCam(!document.body.classList.contains('cam'));
   else if (e.key === 'd' || e.key === 'D') setDark(!darkOn);
-  else if (e.key === 'w' || e.key === 'W') requestApproval('apay'); // demo cue: Accounts Payable asks for approval
 });
 
 // camera mode: mid-tone backdrop for filming the screen (#cam=1 / V toggles)
@@ -595,12 +565,7 @@ const SCREEN_RIGHT = new THREE.Vector3(1, 0, -1).normalize();
 
 function ensureChat(id) {
   if (chatHist[id]) return;
-  const v = R[id].v1;
-  chatHist[id] = [
-    { who: 'agent', text: v.greeting },
-    { who: 'work', i: '⏺', text: 'session attached — live work stream below' },
-  ];
-  if (FILE_GEN[id] && !(tasks && tasks.isLive())) chatHist[id].push({ who: 'file', ...FILE_GEN[id]() }); // demo-only sample file; a live office shows real deliverables
+  chatHist[id] = [{ who: 'agent', text: R[id].v1.greeting || 'What would you like me to do?' }];
 }
 function chatPush(id, msg) {
   ensureChat(id);
@@ -617,16 +582,15 @@ function renderChat(id) {
     if (m.who === 'file') return `
       <div class="m-file" data-i="${i}">
         <div class="f-head"><span>${m.icon}</span><div><div class="f-name">${esc(m.name)}</div><div class="f-meta">${esc(m.meta)}</div></div></div>
-        <pre>${esc(m.content)}</pre>
+        <pre>${linkedResult(m.content, esc)}</pre>
       </div>`;
     if (m.who === 'appr') return `
       <div class="m-appr" data-i="${i}">
         <div class="a-who">needs your approval</div>
         <div class="a-ask">${esc(m.text)}</div>
-        ${m.mock ? `<div class="a-mock">${m.mock}</div>` : ''}
         ${m.pending
           ? '<div class="a-btns"><button class="a-yes">APPROVE</button><button class="a-no">REJECT</button></div>'
-          : `<div class="a-done">${m.approved ? '✓ Approved' : '✗ Rejected'} by AJ</div>`}
+          : `<div class="a-done">${m.approved ? '✓ Approved' : '✗ Rejected'} by you</div>`}
       </div>`;
     return '';
   }).join('');
@@ -639,17 +603,11 @@ function renderChat(id) {
   mMsgs.scrollTop = mMsgs.scrollHeight;
 }
 function renderActivity(id) {
-  const r = R[id], v = r.v1;
-  const task = rnd(v.tasks || ['Working through the queue'])
-    .replace('{co}', rnd(P.co)).replace('{person}', person()).replace('{count}', ri(3, 9));
-  document.getElementById('mNow').innerHTML = `NOW &nbsp;<b>${esc(task)}</b>`;
-  document.getElementById('mStats').innerHTML = (v.stats || []).map(([l, val]) => `
-    <div class="st"><div class="st-l">${esc(l)}</div><div class="st-v">${esc(String(typeof val === 'function' ? val() : val))}</div></div>`).join('');
-  const chip = DEPTS[r.a.dept].chip;
-  const mx = Math.max(...(v.chart || [1]));
-  document.querySelector('#mChart .ch-lbl').textContent = v.chartLbl || '';
-  document.querySelector('#mChart .ch-bars').innerHTML = (v.chart || []).map(n =>
-    `<i style="height:${Math.round(n / mx * 100)}%;background:${chip}"></i>`).join('');
+  const r = R[id];
+  const active = tasks?.tasks.find(t => t.agent === id && t.state === 'doing');
+  document.getElementById('mNow').textContent = active ? active.title : 'No task in progress';
+  document.getElementById('mStats').replaceChildren();
+  document.getElementById('mChart').hidden = true;
   document.getElementById('mFeed').innerHTML = r.feed.map(f => `
     <div class="fe"><span class="fi">${f.i}</span><span>${esc(f.text)}</span><span class="ft">${ago(f.ts)}</span></div>`).join('');
 }
@@ -851,12 +809,10 @@ function sendChat(text) {
           if (j.read) for (const n of j.read.slice(0, 2)) brain.readNote(id, n);
           if (j.tools && j.tools.length) mcp.onToolsUsed(id, j.tools);
         })
-        .catch(e => chatPush(id, { who: 'agent', text: `I couldn't reach Claude (${e.message}).` }));
+        .catch(e => chatPush(id, { who: 'agent', text: `I couldn't reach the office server (${e.message}).` }));
       return;
     }
-    const hit = (r.v1.chat || []).find(c => c.k.some(k => low.includes(k)));
-    const reply = hit ? rnd(hit.r) : rnd(r.v1.fallback || ['On it.']);
-    chatPush(id, { who: 'agent', text: reply });
+    chatPush(id, { who: 'agent', text: 'The office server is unavailable.' });
   }, 450 + Math.random() * 500);
 }
 document.getElementById('mSend').addEventListener('click', () =>
@@ -872,89 +828,6 @@ function ago(ts) {
 }
 
 /* ---------- approval mockups — show AJ exactly what he's approving ---------- */
-function mockupFor(id) {
-  const chip = DEPTS[R[id].a.dept].chip;
-  const pm = profileMockup(R[id].a.dept, R[id].ask, R[id].a.name, esc); if (pm) return pm; // INDUSTRY PROFILE: the trade's own document, or a cover sheet for this ask
-  switch (id) {
-    case 'apay': return `<div class="mk mk-doc">
-      <div class="d-brand">INVOICE AUDIT — #218</div>
-      <div class="d-title">Design contractor</div>
-      <div class="d-line"><span>Invoiced</span><b>14 hrs × $110 = $1,540</b></div>
-      <div class="d-line"><span>Contract rate</span><b>$85/hr (signed 12 Mar)</b></div>
-      <div class="d-line"><span>Variance</span><b>+$350 ⚠</b></div>
-      <div class="d-line"><span>Scope</span><b>matches the brief ✓</b></div>
-      <div class="d-p">Hours and scope check out — only the rate is off, and there's no signed variation covering it. Recommend holding payment and querying the rate before it's paid.</div></div>`;
-    case 'piper': return `<div class="mk mk-doc">
-      <div class="d-brand">AGENTS OFFICE — PROPOSAL</div>
-      <div class="d-title">Ridgeline Property Group</div>
-      <div class="d-line"><span>Seats</span><b>12</b></div>
-      <div class="d-line"><span>Plan</span><b>Growth</b></div>
-      <div class="d-line"><span>Price</span><b>$1,080/mo · 12-mo lock</b></div>
-      <div class="d-p">Proof point: Auckland roofing co — 0 → 40 tracked calls/week in 14 days. Sign-online link included.</div></div>`;
-    case 'bill': return `<div class="mk mk-doc">
-      <div class="d-brand">REFUND VERIFICATION</div>
-      <div class="d-title">Harbour City Roofing — $680</div>
-      <div class="d-line"><span>Reason</span><b>double payment, two cards</b></div>
-      <div class="d-line"><span>Txn #1 / #2</span><b>verified ✓ / duplicate ✓</b></div>
-      <div class="d-line"><span>Account</span><b>14 months, good standing</b></div>
-      <div class="d-p">Legit case. Above my $500 limit — releases the moment you approve.</div></div>`;
-    case 'iggy': return `<div class="mk-phone">
-      <div class="ph-handle"></div>
-      <div class="ph-hook">“calls before 10am are a trap”</div>
-      <div class="ph-sub">connect rates nearly double 10:00–11:30am — across 40,000 dials</div>
-      <div class="ph-ui"><span>♥ 2.4k</span><span>💬 118</span><span>↗ share</span></div></div>`;
-    case 'ada': return `<div class="mk mk-ad">
-      <div class="ad-head"><div class="ad-av"></div><div><div class="ad-who">sahni.ai</div><div class="ad-sp">Sponsored</div></div></div>
-      <div class="ad-text">Cold call anxiety? Your first 5 dials decide your whole day…</div>
-      <div class="ad-media" style="background:linear-gradient(135deg, ${chip}55, ${chip}22)">“the 10am rule — call when they answer”</div>
-      <div class="ad-foot"><span class="ad-hl">Start your free trial</span><span class="ad-cta">SIGN UP</span></div>
-      <div class="ad-stat">CPA $29 · best performer · scaling to $180/day</div></div>`;
-    case 'newt': return `<div class="mk mk-mail">
-      <div class="ml-lab">SUBJECT A</div><div class="ml-sub">calls before 10am are a trap</div>
-      <div class="ml-lab">SUBJECT B</div><div class="ml-sub">we looked at 40,000 calls — call at this time</div>
-      <div class="ml-body">  before 10am ...... 11% connect
-  10:00–11:30 ...... 21% connect
-  after 4pm ........ 9% connect
-
-→ 3,400 subscribers · CTA: reply "10AM"</div></div>`;
-    case 'scout': return `<div class="mk mk-doc">
-      <div class="d-brand">OPPORTUNITY MEMO</div>
-      <div class="d-title">CallForge +8% price rise</div>
-      <div class="d-line"><span>Window</span><b>2–3 weeks</b></div>
-      <div class="d-line"><span>Play</span><b>comparison page + retargeting</b></div>
-      <div class="d-line"><span>Briefed</span><b>META ADS · PROPOSALS</b></div>
-      <div class="d-p">Their G2 reviews already flag value-for-money. Talk-track: 12-month price lock.</div></div>`;
-    case 'enzo': return `<div class="mk mk-doc">
-      <div class="d-brand">PURCHASE ORDER</div>
-      <div class="d-title">FullEnrich — 500 credits</div>
-      <div class="d-line"><span>Cost</span><b>$250 ($0.50/credit)</b></div>
-      <div class="d-line"><span>Current balance</span><b>38 credits — out tomorrow</b></div>
-      <div class="d-line"><span>Burn rate</span><b>~90/week</b></div>
-      <div class="d-p">Same card as last month. Without credits, enrichment stops and the Sales Lead runs dry.</div></div>`;
-    default: {
-      // generic: render the agent's own deliverable in a document frame
-      if (!FILE_GEN[id]) return '';
-      const f = FILE_GEN[id]();
-      return `<div class="mk mk-doc">
-        <div class="d-brand">${esc(f.name)}</div>
-        <div class="ml-body" style="border:0;margin:0;padding:6px 0 0">${esc(f.content.split('\n').slice(0, 9).join('\n'))}</div></div>`;
-    }
-  }
-}
-
-/* ---------- approvals: agent STUCK → amber billboard row → chat approval message ---------- */
-function requestApproval(id, ask) {
-  const r = R[id];
-  if (!r || r.state !== 'working') return;
-  r.state = 'stuck';
-  r.ask = ask || APPROVAL_BY_AGENT[id] || sample(APPROVAL_ASKS[r.a.dept], 1)[0];
-  r.warn.visible = true;
-  const hadChat = !!chatHist[id]; // fresh chats already seed the deliverable card
-  chatPush(id, { who: 'appr', text: r.ask, pending: true, mock: mockupFor(id) });
-  if (FILE_GEN[id] && hadChat) chatPush(id, { who: 'file', ...FILE_GEN[id]() });
-  if (tasks) tasks.onStuck(id, r.ask);
-  syncApprovals();
-}
 // V3.5: a routine's draft is waiting for the owner's OK — the agent stands and waves like any approval; the chat already holds the draft card
 function setStuckLive(id, ask, sid) {
   const r = R[id]; if (!r) return;
@@ -974,12 +847,6 @@ function resolveApproval(id, approved) {
   if (approved) r.cheerUntil = now + 2400; else r.slumpUntil = now + 2600;
   spawnEmote(r, approved ? '✅' : '❌');
   if (r.liveSid) { r.liveSid = null; if (tasks) tasks.resolveLive(id, approved); syncApprovals(); return; } // live: APPROVE sends, REJECT asks for the note
-  if (tasks) tasks.onResolve(id, approved);
-  chatPush(id, {
-    who: 'agent',
-    text: approved ? '✓ Approved — actioning it now. I\'ll log the result in my activity.'
-                   : '✗ Understood — parked. I\'ll adjust and come back with a better version.',
-  });
   syncApprovals();
 }
 function stuckIn(dept) { return Object.values(R).filter(r => r.state === 'stuck' && r.a.dept === dept); }
@@ -1020,51 +887,7 @@ function weightedEv(evs) {
   for (const e of evs) { x -= (e.p || 1); if (x <= 0) return e; }
   return evs[0];
 }
-function fireAgentEvent(seedTs) {
-  const ids = Object.keys(R).filter(id => R[id].v1 && R[id].v1.ev && R[id].state !== 'stuck');
-  const r = R[ids[Math.floor(Math.random() * ids.length)]];
-  const ev = weightedEv(r.v1.ev);
-  const text = ev.t();
-  r.feed.unshift({ i: ev.i, text, ts: seedTs || Date.now() });
-  if (r.feed.length > 30) r.feed.pop();
-  if (!seedTs) {
-    spawnEmote(r, ev.i); // real work events pop their icon over the desk
-    mcp.onAgentEvent(r.a.id, r.a.dept, r.seat, performance.now()); // tool tile pulses + packet beam
-    if (focused === r.a.dept) { // live-update the rail activity row
-      const line = document.querySelector(`[data-line="${r.a.id}"]`);
-      if (line) line.textContent = ev.i + ' ' + text;
-    }
-    if (chatHist[r.a.id]) chatPush(r.a.id, { who: 'work', i: ev.i, text });
-    if (ev.kpi) { const k = KPIS.find(x => x.id === ev.kpi.id); if (k) k.val += ev.kpi.n; }
-    const d = r.a.dept, roll = Math.random();
-    profileTickKpi(d, roll); // INDUSTRY PROFILE: the pod's first number ticks up
-    if (d === 'emails') { if (roll < 0.45) STATS.emailsSent++; else if (roll < 0.7) STATS.drafts++; }
-    else if (d === 'delivery' && roll < 0.2) STATS.reports++;
-    else if (d === 'sales') {
-      if (roll < 0.4) STATS[rnd(['spencer', 'arwin', 'jack'])]++;
-      else if (roll < 0.5) STATS.autoOnb++;
-      else if (roll < 0.56) STATS.managers++;
-    }
-    else if (d === 'marketing') {
-      if (roll < 0.18) STATS.insMkt++;
-      else if (roll < 0.5) STATS.cpa = Math.max(25, STATS.cpa + (Math.random() - 0.55) * 1.2);
-    }
-    else if (d === 'ops' && roll < 0.22) STATS.insOps++;
-    else if (d === 'fin' && roll < 0.3) STATS.billsPaid++;
-    if (ev.brain || Math.random() < 0.12) { brainNotes++; brain.read(r.a.id); } // the Brain shows the read
-    updateBillboards();
-    if (modalOpen === r.a.id && modalTab === 'activity') renderActivity(r.a.id);
-  }
-}
-// seed a believable history so Activity isn't empty at boot
-for (let i = 0; i < 170; i++) fireAgentEvent(Date.now() - ri(2, 200) * 60000);
-for (const r of Object.values(R)) r.feed.sort((a, b) => b.ts - a.ts);
-
-/* ---------- minimal sim: work bobs, screen updates, brain meetings ---------- */
 let meeting = null; // Brain meetings fire ONLY on the X hotkey (AJ's call — demo cue, not ambient)
-let nextApprovalAt = performance.now() + 20000;
-let nextMetricAt = performance.now() + 3000;
-let nextEmoteAt = performance.now() + 2000;
 
 function planMeeting(now) {
   const ids = Object.keys(R).filter(id => R[id].state === 'working');
@@ -1236,45 +1059,10 @@ function tickSim(now, dt) {
       r.warn.scale.set(k, k, 1);
     }
   }
-  // ambient emoji work-bubbles pop over random desks every beat or two
-  if (now > nextEmoteAt) {
-    const ids = Object.keys(R).filter(id => R[id].state === 'working');
-    if (ids.length) spawnEmote(R[ids[Math.floor(Math.random() * ids.length)]],
-      rnd(['💬', '✉️', '📈', '💡', '✓', '📞', '🔍', '📎']));
-    nextEmoteAt = now + 1200 + Math.random() * 1800;
-  }
   tickEmotes(now, dt);
   tickSweep(now);
   brain.tick(now);
-  // schedule a new approval request now and then — capped so a long unattended demo
-  // never ends up with half the office stuck waving (v1 demo-safety rule)
-  if (now > nextApprovalAt && !(tasks && tasks.isLive())) { // V3.5: a live office's approvals are real (routine drafts) — no theatre ones
-    const pending = Object.values(R).filter(r => r.state === 'stuck').length;
-    if (pending < 2) {
-      const ids = Object.keys(R).filter(id => R[id].state === 'working' && !R[id].a.lead);
-      if (ids.length) requestApproval(ids[Math.floor(Math.random() * ids.length)]);
-    }
-    nextApprovalAt = now + 50000 + Math.random() * 40000;
-  }
-  // agent events drive everything — feed, chat streams, billboard metrics (nothing is static)
-  if (now > nextMetricAt) {
-    fireAgentEvent();
-    nextMetricAt = now + 2600 + Math.random() * 3800;
-  }
-  // live screens: every monitor plays its own session; slower cadence when the camera is far away
-  if (hasScreens()) {
-    const slow = view.zoom < 1.4;
-    for (const ss of screenSets) if (ss.live) ss.live.tick(now, slow);
-  }
-  // rotate desk screen content — a couple of screens refresh every beat so the room reads busy
-  else if (Math.floor(now / 1800) !== Math.floor((now - dt * 1000) / 1800)) {
-    const n = 1 + (Math.random() < 0.5 ? 1 : 0);
-    for (let i = 0; i < n; i++) {
-      const ss = screenSets[Math.floor(Math.random() * screenSets.length)];
-      ss.screenSet.draw(sample(WORKLINES[ss.dept], 3).map(l => l.slice(0, 28)));
-      ss.screenSet.tex.needsUpdate = true;
-    }
-  }
+
 }
 
 /* ---------- zoom LOD + HTML overlay projection ---------- */
@@ -1342,6 +1130,8 @@ function sample(arr, n) {
 /* ---------- V3 task boards ---------- */
 function feedPush(r, i, text) {
   r.feed.unshift({ i, text, ts: Date.now() });
+  r.screenSet.draw([r.a.name, text.slice(0, 28), text.slice(28, 56)]);
+  r.screenSet.tex.needsUpdate = true;
   if (r.feed.length > 30) r.feed.pop();
   if (focused === r.a.dept) {
     const line = document.querySelector(`[data-line="${r.a.id}"]`);
@@ -1372,7 +1162,7 @@ tasks = initTasks({
   brainWrite: (id, title) => brain.write(id, title), brain,
   onLive: (h) => { document.querySelector('#topbar .brand .ver').textContent = 'BETA'; document.title = `${h.name} — Agents Office`; brain.setOwner(h.name); brain.setQuiet(true); applyRoster(h.agents); },
   onTools: (agentId, keys) => mcp.onToolsUsed(agentId, keys),
-  requestApproval, setStuck: setStuckLive,
+  setStuck: setStuckLive,
   onUsage: (u) => { if (mcp && mcp.setUsage) mcp.setUsage(u); }, // V3.6: the plan's gauge in the top bar
   getFocused: () => focused, getZoom: () => view.zoom, getFocusDim: () => focusDim,
   toScreen: (p) => toScreen(p), reframe,
@@ -1394,7 +1184,6 @@ resize();
 {
   const h = new URLSearchParams(location.hash.slice(1));
   if (h.get('zoom')) view.zoom = parseFloat(h.get('zoom')) || 1;
-  if (h.get('appr')) requestApproval(h.get('appr') === '1' ? 'apay' : h.get('appr'));
   if (h.get('view') && LAYOUT[h.get('view')]) enterFocus(h.get('view'));
   if (h.get('cam')) setCam(h.get('cam') === '1');
   if (h.get('dark') === '1' || document.body.classList.contains('dark')) setDark(true);
@@ -1406,9 +1195,9 @@ resize();
   }
   syncOverviewBtn();
 }
-window.CC = { hero, flyTo, zoomToDept, zoomOut, zoomToApproval, requestApproval, openAgent, view, applyCamera, R, emotes,
+window.CC = { hero, flyTo, zoomToDept, zoomOut, zoomToApproval, openAgent, view, applyCamera, R, emotes,
   setCam, setDark, brain, connectorReveal: () => mcp.startReveal(performance.now()),
-  toggleBoard: () => tasks.toggle(), addTask: (agentId, title) => tasks.addTask(agentId, title), tasks, routines: () => tasks.routines };
+  toggleBoard: () => tasks.toggle(), tasks, routines: () => tasks.routines };
 
 let last = performance.now();
 function loop(now) {

@@ -2,13 +2,9 @@
 
 ![Agents Office — six department pods around the Brain, with the Task Status panel](assets/readme-hero.jpg)
 
-A 3D isometric office where AI agents do real work on your own Claude login.
+A 3D isometric office that runs tasks with the OpenAI Codex SDK and your local Codex sign-in. The original Claude backend is also available.
 
-Six departments, thirty-five agents at their desks, a task bar that routes what you type to the
-right agent, and a Brain at the centre that is your own folder of notes. Type a task, the office
-gives it to the right person, they read your notes, use the connectors you have already set up
-in Claude Code, do the work, and file the result back into your notes. Everything runs on your
-machine.
+Give one brief to the Office Manager. It can assign any of the thirty-five specialists across six departments. The specialists read your notes, use connected apps, and return their work to the manager. The office saves the finished deliverable in your local notes folder, shown as the Brain.
 
 **Beta.** It works end to end. Expect rough edges and tell us about them in Issues.
 
@@ -19,12 +15,40 @@ it with another product, agent system or workforce. (Formal terms: PolyForm Nonc
 Sahni.ai's additional terms — see [LICENSE](LICENSE).) The page carries the Sahni.ai mark at the
 bottom-left and a licence line along the bottom; leave them in place.
 
+## Run the client demo
+
+From the project folder, run `npm install` and `npx codex login` on first setup, then `npm start`. Open [the local office](http://127.0.0.1:4520) and look for **LIVE · CODEX**. Opening the exported HTML file takes you to the running office.
+
+Type a brief under **Office Manager** and press **Add**. The manager assigns one specialist or divides the work among departments. Expand the assignment under the task box to see who is doing each part. When it says **View result**, expand it to read the combined deliverable.
+
+For a first read-only task with a connected Gmail account, type “List my Gmail labels.” For a Canva task, type “Create an editable Republic Day poster in my Canva account and give me the design link.”
+
+The board starts empty. It shows tasks submitted to this office, including scheduled work. App tasks show **Incomplete** when the provider cannot confirm the action. Successful deliverables are saved under the configured vault’s Agents Office folder.
+
+### Connect the original apps
+
+Click an app icon in the live office to choose an account on the provider’s sign-in page. When the provider approves access and Codex verifies its tools, the icon lights up and agents can use the app immediately. Clicking a connected app gives it a brief green glow. Each connection belongs to the OS user running this local office. `npm run apps` also lists the account’s tool inventory.
+
+Open **Profile → Settings → Applications** to manage the apps and accounts available to Office Manager. For Gmail and apps added from Composio, choose **Add account** to sign in and **Use account** to select the account for tasks. **Log out** disconnects one account. For native OAuth connections, **Switch account** replaces the current sign-in. **Remove app** takes the app and its tools out of this office.
+
+**Add application** searches the Composio catalog, including Twitter and Instagram. You can also register an HTTPS MCP server that exposes an SDK’s tools, or configure a single HTTPS REST operation with its method, description and public or bearer-token authentication. The office saves custom bearer tokens in the OS credential store.
+
+
+- Remote providers include Gmail, Notion, Canva, Meta Ads, Loops, beehiiv, FullEnrich, Apollo, PandaDoc, Xero and Stripe. Their project defaults are in [office-apps.mjs](office-apps.mjs). An existing `npx codex mcp add` registration with the same ID takes precedence, including custom authentication headers, OAuth settings and organization endpoints. A bearer token can be supplied in `AO_<ID>_TOKEN` for providers that support it.
+- Gmail uses the Composio Platform SDK. Click Gmail, select your Google account and approve the permissions. The office verifies mailbox labels before enabling Gmail actions for Codex. The project key comes from Windows Credential Manager (or your OS keyring) or the server’s `COMPOSIO_API_KEY` environment variable. The office directory and local Codex profile identify the account across sessions. [Composio account authorization](https://docs.composio.dev/docs/authentication/manually-authenticating)
+- Canva opens Canva sign-in. Meta Ads opens Pipeboard to select a Facebook ad account. Xero opens Meridian to select an organisation. The office names the service in the sign-in dialog and verifies the selected ad account or organisation before making it available to tasks. Existing direct connections and configured developer clients take precedence. [Pipeboard’s Meta Ads connector](https://github.com/pipeboard-co/meta-ads-mcp) · [Meridian’s Xero guide](https://starter.meridian.pilot.com/help/xero)
+- Microsoft Clarity uses Microsoft's MCP server. `npm run apps -- clarity` starts its account login. HyperFrames includes local composition linting with its published linter. To use hosted video generation instead, register `hyperframes` with `npx codex mcp add hyperframes --url https://mcp.heygen.com/mcp/hyperframes/`.
+- For iMessage, click the icon and enter the BlueBubbles server address and password from your Mac signed in to Messages. The office checks access, saves the pairing in your operating system’s credential store and gives agents two read-only tools for chats and history. A Mac running the office can also use its local `imsg` installation. [BlueBubbles setup](https://docs.bluebubbles.app/server/installation-guides) · [imsg](https://imsg.sh/)
+- Use `mcp.allow` and `mcp.deny` in the office configuration to control access. The default covers the fourteen roster apps. Add another registered Codex MCP server by its ID to a nonempty allow list along with the original apps you want to keep. `tools.web` controls Codex web search.
+
+The default model comes from Codex. Set `AO_CODEX_MODEL` to select a specific model available to your account. Set `AO_BACKEND=claude` to use the original Claude backend and the Claude-specific setup below.
+
 ## Latest updates
 
 ![The calendar — tasks and routines on their days, a routine being scheduled from a date](assets/readme-calendar.jpg)
 
 - **The calendar (P)** — 17 Sep 2026 · Everything on the day it belongs to: finished tasks, today's work, tasks you have scheduled, and every routine projected forward. Click any day to schedule a task for it, or switch on REPEAT to start a routine from that date. A rail lists the routines themselves. Month and week, dark mode too. → [The calendar](#the-calendar-everything-on-the-day-it-belongs-to)
-- **Agent Teams** — 16 Sep · Press TEAM or say "as a team": the department lead splits the job across its desks, they work at the same time, leave notes for each other, and the lead writes the final. → [Agent Teams](#agent-teams-the-lead-splits-it-across-the-desks)
+- **Office Manager** assigns the right desks, coordinates handoffs across departments, and returns one result. [Office Manager and agent teams](#office-manager-and-agent-teams)
 - **Claude in Chrome** — 16 Sep · The agents can use your own browser for any site you are signed in to, under the same read-freely, act-only-when-asked rule. → [Claude in Chrome](#claude-in-chrome-the-agents-can-use-your-browser)
 - **Models by name, effort, and the usage gauge** — 9 Sep · Sonnet, Opus or Fable per task, routine, agent or office; an effort menu; your plan's session and week in the top bar. → [Which model](#which-model-and-how-much-of-your-plan)
 - **Routines** — 9 Sep · Tasks on the office's own clock, with "needs my OK" before anything goes out. → [Routines](#routines-the-office-runs-on-its-own-clock)
@@ -37,9 +61,9 @@ The full list, release by release: [CHANGELOG](CHANGELOG.md).
 - macOS or Linux (Windows: works with `npm` commands directly, `./setup` is Bash only)
 - Node.js 20+ — https://nodejs.org
 - git
-- **Claude Code**, logged in with your Claude account, or an `ANTHROPIC_API_KEY`
+- A Codex sign-in for the default backend. For the optional Claude backend, use Claude Code or an `ANTHROPIC_API_KEY`.
 
-## Install
+## Install with the original Claude setup
 
 ```bash
 git clone https://github.com/ajsahni/agents-office.git
@@ -50,14 +74,13 @@ npm start        # → http://localhost:4520
 
 Without `./setup`: `npm install && node build.mjs && npm start`.
 
-## First five minutes
+## First five minutes with Claude
 
 1. Open http://localhost:4520. The panel on the right says **LIVE · CLAUDE** when the server is
    connected. Double-clicking `dist/command-centre-v2.html` opens the same office on its own,
    without a server, in demo mode.
-2. In the bar at the top of the panel, pick a department, type a task in plain words, press **Add**.
-   Claude picks the agent and names them; the task appears in the feed; the agent picks it up,
-   works, and the deliverable lands in that agent's chat and in your brain folder as a note.
+2. Type a task in the bar at the top of the panel and press **Add**.
+   The Office Manager shows who received the work. Open **View result** when the task finishes. The deliverable also appears in the primary specialist’s chat and your brain folder.
 3. Click any agent to talk to them. They answer in their role, grounded in your notes.
    Say `revise: make it shorter` and they rework their last deliverable.
 4. Press **G**, or click the Brain, to open your notes as a graph. Hover a note to see its links,
@@ -68,7 +91,7 @@ Without `./setup`: `npm install && node build.mjs && npm start`.
    one sentence about their own job. Point the brain at your notes, then teach them how you
    work (below). That is where the office becomes yours.
 
-## Connectors
+## Claude connectors
 
 The bar under **CONNECTED TO** is real: it is the list from `claude mcp list` on this machine,
 which is the same list the agents get as tools. Gmail, Slack, Notion, Google Drive, Canva,
@@ -197,7 +220,7 @@ Three ways to set one, all the same underneath:
 
 - **Type it in the bar with the time in the sentence.** `every weekday at 8am, triage the
   inbox and tell me what needs me`. The hint line reads the schedule back before you press Add.
-  Or press **REPEAT** and pick a cadence and a time. Times are this machine's clock.
+  Or open **Options**, press **Repeat** and pick a cadence and a time. Times are this machine's clock.
 
 The task box grows as you type (Shift+Enter for a new line, Enter adds). The ⤢ button in the box, or
 ⌘⇧E, opens a big editor with room for a whole brief; ⌘↵ adds from there, Esc closes.
@@ -236,43 +259,24 @@ the timetable is never a guess; click one to see only its days. Filters by depar
 on or off, done on or off, and a search box. Click a card: a finished task opens the agent's chat
 with the deliverable; a routine run shows RUN NOW, PAUSE, DELETE; a scheduled task can be cancelled.
 
-**Click any day to schedule.** Write what should happen, pick the department, the time and the
-model, press ADD: Claude names the agent now and the office runs it at that minute, page open or
-not, and it lands in the panel like any task (waiting for your OK if it would send anything). A
+**Click any day to schedule.** Write what should happen, choose a time and press **Add**. The office assigns the task now and runs it at the scheduled time, even with the page closed. The result lands in the panel and waits for your OK if it would send anything. A
 run missed while the office was off happens once when it comes back, marked LATE. Switch on
 **REPEAT**, pick the cadence, and it becomes a routine that starts on that date — `every weekday
 · 08:00 · from 5 Oct` — and shows on the grid from that day forward and never before it
 (Emails, Accounting and Sales, as routines are). Scheduled tasks also show under the SCHEDULED
 chip in the panel and in the SCHEDULED column on the board, with CANCEL.
 
-## Agent Teams: the lead splits it across the desks
+## Office Manager and agent teams
 
-Some jobs are three jobs. Press **TEAM** in the bar, or just say it (`as a team, …`, `get the
-team on this`, `spawn three teammates to …`), and the task goes to the department lead instead of
-one specialist. The lead reads your notes and splits the request into two to four independent
-pieces, each on the desk whose job or skills fit it (it may keep one). The pieces run **at the
-same time**: one Claude process per desk, each with its own context, its own brief, skills and
-lessons, and the same connectors. Each teammate can leave a note for another teammate or the lead
-(`@lead: the two hook lines clash`); the notes pop as 💬 over the desks and reach the lead. When the
-last piece is in, the lead writes the finished deliverable from all of them and ends it with one
-line saying who did what.
+The Office Manager reads the whole brief, considers each specialist's role, skills, and apps, and assigns the work. You can submit from the whole-office view, a department view, or a calendar date. A request for one deliverable usually goes to one specialist. A brief covering several specialties gets named assignments, with the first specialist's desk holding the combined result.
 
-What you see: the lead's card with a ⚑ and a TEAM chip, a ↳ piece card on every teammate's desk,
-all IN PROGRESS together; each finished piece lands in that teammate's own chat and walks back to
-the lead as a 📋; the lead's card finishes last with the combined result, and the note in your
-brain carries the final, then every piece under its own heading, then the notes they left each
-other. `revise: …` to the lead reworks the final from the same pieces without re-running them.
-A team task that needs your OK waits like any other; APPROVE and the lead alone does the outbound
-step. Routines can be teams too (`"team": true` in `routines.json`; the lead owns it).
+Each specialist runs in a separate session with its own instructions and relevant company notes. Independent assignments can run together. If one specialist needs another's findings, the manager passes the finished work on. After the assignments finish, the manager combines them and records incomplete work. The server continues after the browser closes.
 
-Why the office builds this itself: Claude Code has its own agent teams, but it only spawns
-teammates in an interactive terminal, never in the headless runs the office makes. What runs here
-is the same shape (lead, teammates, a shared piece list, notes between them), made of real
-separate Claude sessions on your login. A team costs more of your plan than one agent: two to four
-runs plus the lead's plan and final. Use it for work with independent parts — angles, a review
-from three sides, a launch with a copy, a design and a schedule piece — not for one linear job.
-`teams.max` in `office.config.json` caps the desks (default 4); `teams.enabled: false` hides the
-button and makes "as a team" an ordinary task.
+For a brief with separate deliverables, the manager files the finished sections together. It uses an additional model call when the findings need a unified write-up. If planning times out, the manager can match the brief to the roster locally and dispatch the workers. If the final write-up times out, the result includes the specialists' completed reports. The expanded assignment identifies either fallback.
+
+Open the assignment under the task box to see each desk and its progress. The final Markdown note includes the combined result, the workers' contributions and any notes they exchanged. To request edits, open the primary specialist's chat and type `revise: ...`.
+
+`teams.max` in `office.config.json` limits the number of specialists per brief and defaults to four. Setting `teams.enabled` to `false` assigns one specialist per request. Explicitly department-scoped team requests and existing department-led routines use that department's lead.
 
 ## Claude in Chrome: the agents can use your browser
 
@@ -320,12 +324,12 @@ you already pay for, and the gauge is there to show it.
 `office.config.json`:
 
 ```json
-{ "name": "Northgate Studio", "brain": "./brain", "port": 4520, "model": "" }
+{ "name": "Agents Office", "brain": "./brain", "port": 4520, "model": "" }
 ```
 
 - **name** — your business. It appears in the title and in every agent's brief.
 - **brain** — a folder of Markdown notes with `[[wiki links]]`. An Obsidian vault works as is.
-  The sample brain in `brain/` is a small fictional studio so the office works out of the box.
+  The default brain folder holds your own notes and saved task results.
   Point this at your own notes and rebuild (`node build.mjs`) or just restart the server.
 - **port** — where the office listens.
 - **model** — `sonnet` (default), `opus` or `fable`. The office default; a routine, an agent or a task can set its own.
@@ -352,7 +356,7 @@ every note they read, so your graph grows as the office works.
 ## The build loop
 
 ```bash
-npm run check         # build, offline smoke test in a headless browser, server smoke test
+npm run check         # build, isolated UI checks in a headless browser, server smoke test
 npm run check:live    # the same, plus real runs through Claude: a task, a routine, an Opus task, a team, a browser task, a chat turn
 ```
 
@@ -375,8 +379,8 @@ first thing to run after any change.
 | `SKILLS.md` | The guide to briefs and skills |
 | `CLAUDE.md` | What Claude Code does when you ask it to change agents, write a skill, put a routine on the timetable, or change connectors in this folder |
 | `graph-build.mjs` | Reads your brain folder and lays out the graph |
-| `dist/command-centre-v2.html` | The office as one built file (`node build.mjs` from `src/`); the server serves it, or double-click it for the demo |
-| `brain/` | The sample brain |
+| `dist/command-centre-v2.html` | The office as one built file (`node build.mjs` from `src/`); the server serves it, or double-click it to open the local office |
+| `brain/` | Your office notes |
 | `data/tasks.json` | Your tasks (created on first run, ignored by git) |
 
 ## Privacy

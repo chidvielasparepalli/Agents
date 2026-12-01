@@ -7,6 +7,7 @@
 // names them; AUTO (empty) = the model's own default (Opus runs at high). Same four places, same
 // precedence as the model, then the model's own.
 export const MODELS = {
+  codex: { key: 'codex', name: 'Codex' },
   sonnet: { key: 'sonnet', name: 'Sonnet', flag: 'sonnet', id: 'claude-sonnet-5' },
   opus:   { key: 'opus',   name: 'Opus',   flag: 'opus',   id: 'claude-opus-5', effort: 'high' },
   fable:  { key: 'fable',  name: 'Fable',  flag: 'fable',  id: 'claude-fable-5-1' },
@@ -41,6 +42,7 @@ export function effortFor({ task, routine, agent, office, model } = {}) {
 export function normModel(s) {
   const t = String(s || '').toLowerCase().trim();
   if (!t) return null;
+  if (t === 'codex') return t;
   for (const k of MODEL_KEYS) if (t === k || t.includes(k)) return k;
   return null;
 }

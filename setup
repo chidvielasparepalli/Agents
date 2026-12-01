@@ -47,4 +47,4 @@ fi
 echo; echo "${GREEN}${BOLD}Setup complete.${RESET}"; echo
 echo "  1. Point it at your notes: edit ${BOLD}office.config.json${RESET} (name, brain folder). The sample brain works out of the box."
 echo "  2. Start:  ${BOLD}npm start${RESET}"
-echo "  3. Open:   ${BOLD}http://localhost:$PORT${RESET} — type a task in the bar, pick a department, press Add."
+echo "  3. Open:   ${BOLD}http://localhost:$PORT${RESET} — give the Office Manager a task and press Add."

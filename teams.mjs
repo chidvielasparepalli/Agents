@@ -79,7 +79,7 @@ export function teamSection({ me, lead, pieces, nameOf }) {
   const others = pieces.filter(p => p.agent !== me.id);
   const ids = [...new Set(['lead', ...pieces.map(p => p.agent)])].filter(x => x !== me.id);
   return 'TEAM\n' +
-    `You are working as part of a team led by ${nameOf(lead.id)}${me.id === lead.id ? ' (you)' : ''}. Each teammate does one piece at the same time; the lead then writes the finished deliverable from all the pieces.\n` +
+    `You are working as part of a team led by ${nameOf(lead.id)}${me.id === lead.id ? ' (you)' : ''}. Each teammate owns one assignment. The lead writes the finished deliverable from the team's work.\n` +
     `Your piece: ${mine ? mine.title : '(none)'}\n` +
     (others.length ? 'The other pieces, so you do not repeat them:\n' + others.map(p => `- ${nameOf(p.agent)}: ${p.title}`).join('\n') + '\n' : '') +
     'Do only your piece, completely. Write it as the finished thing, not a plan. At most 220 words unless a skill sets a shape.\n' +
@@ -122,4 +122,18 @@ export async function pool(items, n, fn) {
   const worker = async () => { while (i < items.length) { const k = i++; out[k] = await fn(items[k], k); } };
   await Promise.all(Array.from({ length: Math.min(n, items.length) }, worker));
   return out;
+}
+
+// Run independent assignments together. Completed work is available to a dependent
+// specialist and is retained if a previously dispatched plan resumes.
+export async function workPlan(pieces, max, work) {
+  const completed = new Map(pieces.filter(p => p.state === 'done').map(p => [p.agent, p]));
+  while (completed.size < pieces.length) {
+    const ready = pieces.filter(p => !completed.has(p.agent) && (p.after || []).every(id => completed.has(id)));
+    if (!ready.length) throw new Error('The assignments contain an unresolved dependency.');
+    await pool(ready, max, async p => {
+      await work(p, (p.after || []).map(id => completed.get(id)));
+      completed.set(p.agent, p);
+    });
+  }
 }

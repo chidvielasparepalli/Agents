@@ -12,6 +12,9 @@
 import * as THREE from 'three';
 import { MCP_LOGOS, MCP_BY_DEPT } from './mcplogos.js';
 import { applyAgentTools, profileShared } from './profile.js';
+import { initApplicationSettings } from './application-settings.js';
+import { fromSummary } from './connectors.js';
+import { appGlow, connectionControls } from './app-connections.js';
 
 // agent → tools they'd plausibly be driving (falls back to any connector in the dept's dock)
 export const AGENT_MCP = {
@@ -104,7 +107,7 @@ export function initMcp({ scene, hud, LAYOUT, DEPTS, FR, R, connectors = null })
     const anchor = new THREE.Vector3(
       L.pos[0] + D.dir.x * D.dist, D.h, L.pos[1] + D.dir.z * D.dist);
     byDept[dept] = [];
-    keys.forEach((key, i) => {
+    const addItem = (key, i) => {
       const def = LOGOS[key];
       const tex = loader.load(def.img);
       tex.colorSpace = THREE.SRGBColorSpace;
@@ -134,7 +137,8 @@ export function initMcp({ scene, hud, LAYOUT, DEPTS, FR, R, connectors = null })
       items.push(item);
       byDept[dept].push(item);
       byDeptKey[dept + ':' + key] = item;
-    });
+    };
+    keys.forEach(addItem);
 
     // the group label — this is what names the dock "CONNECTORS" at every zoom
     const conn = document.createElement('div');
@@ -142,7 +146,7 @@ export function initMcp({ scene, hud, LAYOUT, DEPTS, FR, R, connectors = null })
     conn.innerHTML = `<span class="dot" style="background:${DEPTS[dept].chip}"></span>CONNECTORS`;
     hud.appendChild(conn);
     docks[dept] = {
-      anchor, conn,
+      anchor, conn, addItem,
       seats: Object.values(R).filter(r => r.a.dept === dept).map(r => r.seat),
       nextAmbient: performance.now() + 600 + Math.random() * 1400,
     };
@@ -157,31 +161,100 @@ export function initMcp({ scene, hud, LAYOUT, DEPTS, FR, R, connectors = null })
   // of the strip and each runs its OWN loom (below) instead of joining any dept's cluster/fan
   const SHARED = LIVE ? connectors.shared : (profileShared() || { notion: '#151414', gmail: '#EA4335' });
   const uniqKeys = [...new Set(Object.values(BY_DEPT).flat())].filter(k => !SHARED[k]);
-  for (const k of ((LIVE && connectors.off) || [])) if (!uniqKeys.includes(k)) uniqKeys.push(k); // present but unusable: shown grey, never wired
+  const serverByKey = new Map((connectors?.servers || []).map(s => [s.key || s.id, s]));
+  for (const k of serverByKey.keys()) if (!SHARED[k] && !uniqKeys.includes(k)) uniqKeys.push(k);
   for (const k of Object.keys(SHARED)) uniqKeys.push(k);
   const topconn = document.getElementById('topconn');
   const topImgs = {};
-  if (topconn) {
-    topconn.innerHTML = `<span class="tc-lab"><span class="dot"></span>CONNECTED TO</span>`;
-    uniqKeys.forEach((k, i) => {
+  const controls = LIVE && connectionControls({ servers: connectors.servers, refreshing: connectors.refreshing, updateApp });
+  function labelButton(key, button, img) {
+    const server = serverByKey.get(key);
+    const status = STATUS[key];
+    const displayName = server?.name || LOGOS[key].name;
+    const connected = !LIVE || status === 'connected';
+    const connectLabel = server?.connection ? `Connect ${displayName} through ${server.connection.provider}` : `Connect ${displayName}`;
+    const label = !LIVE ? `Open the live office to connect ${displayName}` : connected ? `${displayName} · connected` : connectLabel;
+    if (button.dataset.status) img.classList.remove('st-' + button.dataset.status);
+    button.dataset.status = status || 'preview';
+    button.title = label;
+    button.setAttribute('aria-label', label);
+    img.classList.toggle('off', !connected);
+    if (!connected) img.classList.add('st-' + status);
+  }
+  function updateApp(server, glow) {
+    const key = server.key || server.id;
+    const img = topImgs[key];
+    if (!img) return;
+    serverByKey.set(key, server);
+    const status = !server.allowed || server.denied ? 'denied' : server.status;
+    if (glow && status === 'connected') { appGlow(img.parentElement); window.dispatchEvent(new Event('office-account-connected')); }
+    if (STATUS[key] === status) return;
+    STATUS[key] = status;
+    labelButton(key, img.parentElement, img);
+    stripDept = undefined;
+    if (status !== 'connected') {
+      for (const [dept, keys] of Object.entries(BY_DEPT)) {
+        const index = keys.indexOf(key);
+        if (index < 0) continue;
+        keys.splice(index, 1);
+        const item = byDeptKey[dept + ':' + key];
+        delete byDeptKey[dept + ':' + key];
+        byDept[dept].splice(byDept[dept].indexOf(item), 1);
+        byDept[dept].forEach((other, i) => { other.i = i; other.n = keys.length; });
+        items.splice(items.indexOf(item), 1);
+        sprites.splice(sprites.indexOf(item.sprite), 1);
+        scene.remove(item.sprite, item.glow);
+        item.label.remove(); item.sprite.material.map.dispose(); item.sprite.material.dispose(); item.glow.material.dispose();
+      }
+      const sh = shared[key];
+      if (sh) {
+        sh.drop.remove(); sh.jdot.remove();
+        for (const w of Object.values(sh.wires)) { w.dot.remove(); w.path.remove(); }
+        delete shared[key]; delete SHARED[key]; inkBlack.delete(key);
+      }
+      return;
+    }
+    for (const dept of server.depts || []) {
+      const keys = BY_DEPT[dept];
+      if (!keys || keys.includes(key)) continue;
+      keys.push(key);
+      docks[dept].addItem(key, keys.length - 1);
+      for (const item of byDept[dept]) item.n = keys.length;
+    }
+    if ((server.depts || []).length >= 4 && !shared[key]) {
+      const ink = fromSummary({ servers: [server] }).shared[key];
+      if (ink === '#151414') inkBlack.add(key);
+      SHARED[key] = ink === '#151414' && document.body.classList.contains('dark') ? '#E8E6DF' : ink;
+      addShared(key, Object.keys(shared).length);
+    }
+  }
+  function appendButton(k, i) {
       const img = document.createElement('img');
       img.src = LOGOS[k].img;
-      img.alt = img.title = LOGOS[k].name;
-      if (STATUS[k] && STATUS[k] !== 'connected') { // real list: a server that is there but not usable
-        img.classList.add('off', 'st-' + STATUS[k]);
-        img.title = LOGOS[k].name + ' — ' + (k === 'chrome' && STATUS[k] === 'pending' ? 'Claude in Chrome extension not paired on this machine — run `claude --chrome` once, then restart the office' // V3.2 (16 Sep)
-          : ({ 'needs-auth': 'needs authentication (run claude, then /mcp)', failed: 'failed to connect', pending: 'connecting…', denied: 'connected · blocked for agents in office.config.json' }[STATUS[k]] || STATUS[k]));
-      }
+      img.alt = '';
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.dataset.app = serverByKey.get(k)?.id || k;
+      labelButton(k, button, img);
       img.style.setProperty('--d', (0.15 + i * 0.09) + 's'); // staggered pop-in on load
       img.addEventListener('animationend', (e) => { if (e.animationName === 'tcin') img.classList.add('in'); });
-      img.addEventListener('click', () => fireConnector(k)); // presenter cue: click a logo → its dept(s) light up
-      topconn.appendChild(img);
+      button.addEventListener('click', () => {
+        if (!LIVE) window.open(`http://127.0.0.1:${topconn.dataset.officePort}/#connect=${encodeURIComponent(k)}`, '_blank', 'noopener,noreferrer');
+        else if (STATUS[k] === 'connected') appGlow(button);
+        else if (STATUS[k] === 'disconnected' || serverByKey.get(k)?.login === 'token') settingsPanel.openApplications(serverByKey.get(k).id);
+        else controls.open(serverByKey.get(k), button);
+      });
+      button.appendChild(img);
+      topconn.appendChild(button);
       topImgs[k] = img;
-    });
+  }
+  if (topconn) {
+    topconn.innerHTML = '<span class="tc-lab"><span class="dot"></span>CONNECTED TO</span>';
+    uniqKeys.forEach(appendButton);
     if (LIVE && !uniqKeys.length) { // honest empty state — nothing is wired until the user connects something
       const none = document.createElement('span');
       none.className = 'tc-none';
-      none.textContent = 'nothing yet — connect in claude.ai or run: claude mcp add';
+      none.textContent = 'No apps available';
       topconn.appendChild(none);
     }
   }
@@ -191,6 +264,30 @@ export function initMcp({ scene, hud, LAYOUT, DEPTS, FR, R, connectors = null })
   // read as "drones attacking the pods", AJ). Zoomed in, tile→desk beams as before.
   // volleyAt schedules the boot/replay flourish: a pulse from every connector into its dept(s).
   let cam = null, dockAcur = 0;
+  function syncApplications(rows) {
+    const keys = new Set(rows.map(app => app.key || app.id));
+    for (const [key, app] of serverByKey) {
+      if (keys.has(key)) continue;
+      updateApp({ ...app, status: 'disconnected' }, false);
+      topImgs[key]?.parentElement.remove();
+      delete topImgs[key]; delete STATUS[key]; serverByKey.delete(key);
+      const index = uniqKeys.indexOf(key);
+      if (index >= 0) uniqKeys.splice(index, 1);
+    }
+    for (const app of rows) {
+      const key = app.key || app.id;
+      if (!topImgs[key]) {
+        LOGOS[key] = fromSummary({ servers: [app] }).logos[key];
+        serverByKey.set(key, app); uniqKeys.push(key);
+        appendButton(key, 0);
+      }
+      updateApp(app, false);
+    }
+    connectors.servers.splice(0, connectors.servers.length, ...rows);
+    if (rows.length) topconn.querySelector('.tc-none')?.remove();
+    stripDept = undefined;
+  }
+  const settingsPanel = LIVE ? initApplicationSettings({ syncApplications, connect: controls.open }) : null;
   let volleyAt = performance.now() + uniqKeys.length * 90 + 900;
 
   // ── permanent wiring loom (overview mode) ──
@@ -241,7 +338,7 @@ export function initMcp({ scene, hud, LAYOUT, DEPTS, FR, R, connectors = null })
   // units along the edge from the dept's port (cables plugged in side by side, never merged).
   // Traffic keyed to a shared connector pulses on ITS wire, not the dept trunk.
   const shared = {};
-  Object.keys(SHARED).forEach((key, si) => {
+  function addShared(key, si) {
     const ink = SHARED[key];
     const drop = document.createElementNS(svgNS, 'path'); // logo → junction
     drop.setAttribute('fill', 'none');
@@ -274,7 +371,8 @@ export function initMcp({ scene, hud, LAYOUT, DEPTS, FR, R, connectors = null })
         fport: [L.pos[0] - L.w / 2 + 4 * (si + 1), 1.3, L.pos[1] - L.d / 2] };
     });
     shared[key] = { ink, drop, jdot, wires: wiresOf, offset: 0, jy: 92 + si * 10 };
-  });
+  }
+  Object.keys(SHARED).forEach(addShared);
 
   // ── the MODEL layer (AJ, 5 Sep 2026): Claude + ChatGPT run the office headless ──
   // Two logos on the right of the top bar, each wired straight into the Brain pod — the
@@ -317,7 +415,8 @@ export function initMcp({ scene, hud, LAYOUT, DEPTS, FR, R, connectors = null })
   let usageEl = null;
   function setUsage(u) {
     if (!topmodels) return;
-    if (modelImgs.chatgpt) { modelImgs.chatgpt.remove(); delete modelImgs.chatgpt; const w = mwires.chatgpt; if (w) { w.path.setAttribute('d', ''); w.dot.setAttribute('opacity', 0); delete mwires.chatgpt; } }
+    const hiddenModel = u?.backend === 'codex-sdk' ? 'claude' : 'chatgpt';
+    if (modelImgs[hiddenModel]) { modelImgs[hiddenModel].remove(); delete modelImgs[hiddenModel]; const w = mwires[hiddenModel]; if (w) { w.path.setAttribute('d', ''); w.dot.setAttribute('opacity', 0); delete mwires[hiddenModel]; } }
     if (!usageEl) { usageEl = document.createElement('span'); usageEl.className = 'tm-usage'; topmodels.appendChild(usageEl); }
     const when = ts => ts ? new Date(ts).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' }) : '—';
     const bar = (lab, x) => { if (!x) return ''; const cls = x.percent >= 90 ? 'c' : x.percent >= 75 ? 'w' : ''; return `<span>${lab}</span><span class="ub"><i class="${cls}" style="width:${x.percent}%"></i></span><b>${x.percent >= 100 ? 'LIMIT' : x.percent + '%'}</b>`; };
@@ -329,7 +428,7 @@ export function initMcp({ scene, hud, LAYOUT, DEPTS, FR, R, connectors = null })
       const w = u.window || {}; const n = w.tokens || 0; const tok = n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'K' : String(n);
       usageEl.className = 'tm-usage off';
       usageEl.innerHTML = `<span>THIS WINDOW</span><b>${tok}</b><span>TOKENS</span><span class="sep">·</span><b>${w.runs || 0}</b><span>RUNS</span>` + (w.resetsAt ? `<span class="sep">·</span><span>RESETS</span><b>${new Date(w.resetsAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}</b>` : '');
-      usageEl.title = `Claude's usage gauge is unavailable (${u.reason || 'no answer'}). This is the office's own count for the current five-hour window.`;
+      usageEl.title = u.backend === 'codex-sdk' ? 'Tokens and completed Codex turns in the current five-hour office window.' : `Claude's usage gauge is unavailable (${u.reason || 'no answer'}). This is the office's own count for the current five-hour window.`;
     } else { usageEl.className = 'tm-usage off'; usageEl.innerHTML = '<span>USAGE UNAVAILABLE</span>'; usageEl.title = (u && u.reason) || ''; }
   }
   function modelPulse(k, strong = false) {
@@ -357,7 +456,10 @@ export function initMcp({ scene, hud, LAYOUT, DEPTS, FR, R, connectors = null })
       if (f) {
         topconn.style.opacity = 1; topconn.style.visibility = 'visible';
         if (stripDept !== f) { // centre the strip and name the department it feeds
-          for (const [k, img] of Object.entries(topImgs)) img.style.display = BY_DEPT[f].includes(k) ? '' : 'none';
+          for (const [k, img] of Object.entries(topImgs)) {
+            const departments = serverByKey.get(k)?.depts;
+            img.parentElement.hidden = !(departments ? departments.includes(f) : BY_DEPT[f].includes(k));
+          }
           topconn.classList.add('focus');
           topconn.querySelector('.tc-lab').innerHTML =
             `<span class="dot" style="background:${DEPTS[f].chip}"></span>${DEPTS[f].short} · CONNECTED TO`;
@@ -366,7 +468,7 @@ export function initMcp({ scene, hud, LAYOUT, DEPTS, FR, R, connectors = null })
         topconn.style.opacity = wireA;
         topconn.style.visibility = wireA < 0.02 ? 'hidden' : 'visible';
         if (stripDept !== null) {
-          for (const img of Object.values(topImgs)) img.style.display = '';
+          for (const img of Object.values(topImgs)) img.parentElement.hidden = false;
           topconn.classList.remove('focus');
           topconn.querySelector('.tc-lab').innerHTML = `<span class="dot"></span>CONNECTED TO`;
         }
@@ -468,27 +570,13 @@ export function initMcp({ scene, hud, LAYOUT, DEPTS, FR, R, connectors = null })
       const k = (now - p.t0) / p.dur;
       if (k < 0) continue;
       if (k >= 1) { p.el.remove(); wirePulses.splice(i, 1); continue; }
-      const path = p.model ? mwires[p.model].path
-        : (p.shared && shared[p.shared].wires[p.dept]) ? shared[p.shared].wires[p.dept].path : wires[p.dept].path;
-      if (!path.getAttribute('d')) { p.el.remove(); wirePulses.splice(i, 1); continue; } // wire hidden (other dept in focus)
+      const path = p.model ? mwires[p.model]?.path
+        : shared[p.shared]?.wires[p.dept]?.path || wires[p.dept].path;
+      if (!path?.getAttribute('d')) { p.el.remove(); wirePulses.splice(i, 1); continue; } // wire hidden (other dept in focus)
       const e = k * k * (3 - 2 * k);
       const pt = path.getPointAtLength((p.reverse ? 1 - e : e) * path.getTotalLength());
       p.el.setAttribute('cx', pt.x); p.el.setAttribute('cy', pt.y);
       p.el.setAttribute('opacity', (k < 0.15 ? k / 0.15 : k > 0.8 ? (1 - k) / 0.2 : 1) * 0.55 * wireA);
-    }
-  }
-
-  function fireConnector(key) {
-    const now = performance.now();
-    for (const [dept, keys] of Object.entries(BY_DEPT)) {
-      if (!keys.includes(key)) continue;
-      const item = byDeptKey[dept + ':' + key];
-      const seats = docks[dept].seats;
-      if (!item || !seats.length) continue;
-      pulse(item, now, 0.3);
-      const seat = seats[Math.floor(Math.random() * seats.length)];
-      spawnBeam(item, seat, now, { count: 3 });                                        // tool → desk
-      spawnBeam(item, seat, now, { reverse: true, count: 2, delay: 650, scale: 0.8 }); // desk → tool ack
     }
   }
 
@@ -604,7 +692,7 @@ export function initMcp({ scene, hud, LAYOUT, DEPTS, FR, R, connectors = null })
     const r = R[agentId]; if (!r || !Array.isArray(keys)) return;
     keys.forEach((key, i) => setTimeout(() => {
       const t = performance.now();
-      if (key === 'web') { modelPulse('claude', true); return; }
+      if (key === 'web') { modelPulse(modelImgs.claude ? 'claude' : 'chatgpt', true); return; }
       const item = byDeptKey[r.a.dept + ':' + key] || items.find(it => it.key === key);
       if (!item) return;
       pulse(item, t, 0.3);
@@ -650,20 +738,6 @@ export function initMcp({ scene, hud, LAYOUT, DEPTS, FR, R, connectors = null })
     // the sprites/labels/pills hidden and routes all traffic onto the wires.
     const dockA = 0;
     dockAcur = dockA;
-
-    // boot/replay flourish: ONE gentle pulse per department, well spaced — a per-connector
-    // volley (17 exchanges at once) read as a barrage
-    if (volleyAt && now > volleyAt) {
-      const go = !focused;
-      volleyAt = 0;
-      if (go) Object.keys(BY_DEPT).forEach((dept, i) => setTimeout(() => {
-        const its = byDept[dept], seats = docks[dept].seats;
-        if (!its.length || !seats.length) return;
-        const item = its[Math.floor(Math.random() * its.length)];
-        pulse(item, performance.now(), 0.3);
-        spawnBeam(item, seats[Math.floor(Math.random() * seats.length)], performance.now(), { scale: 0.9 });
-      }, 350 + i * 420));
-    }
 
     // current dock anchor per dept: overview anchor, lerped to the focus anchor (if any)
     // by focusDim while that dept is focused
@@ -721,18 +795,7 @@ export function initMcp({ scene, hud, LAYOUT, DEPTS, FR, R, connectors = null })
       dk.conn.style.transform = `translate(${sx}px,${sy}px) translate(-50%,-100%) scale(${pillScale})`;
       dk.conn.style.opacity = (dimmed ? 1 - 0.85 * focusDim : 1) * dockA;
 
-      // steady exchange: a random connector and a random desk trade packets both ways —
-      // the constant "connectors helping the agents" energy AJ asked for
-      if (now > dk.nextAmbient && dk.seats.length && n) { // n = 0 when no connector is wired to this pod — nothing to pulse
-        const item = byDept[dept][Math.floor(Math.random() * n)];
-        const seat = dk.seats[Math.floor(Math.random() * dk.seats.length)];
-        const outFirst = Math.random() < 0.5;
-        pulse(item, now, 0.18);
-        spawnBeam(item, seat, now, { reverse: !outFirst, count: 3, scale: 0.8 });
-        spawnBeam(item, seat, now, { reverse: outFirst, count: 2, delay: 700, scale: 0.7 });
-        // overview wires want calm — sparse pulses; zoomed-in docks keep the busy exchange
-        dk.nextAmbient = now + (1300 + Math.random() * 1900) * (focused && focused !== 'brain' ? 1.5 : 2.8);
-      }
+
     }
     tickBeams(now);
     tickStreams(now, focused, focusDim);
@@ -742,6 +805,11 @@ export function initMcp({ scene, hud, LAYOUT, DEPTS, FR, R, connectors = null })
 
   // dark mode: the two ink-coloured looms (Notion, ChatGPT) would vanish on a dark ground
   const inkBlack = new Set(Object.keys(SHARED).filter(k => SHARED[k] === '#151414'));
+  if (controls) {
+    controls.resume(topImgs);
+    const target = new URLSearchParams(location.hash.slice(1)).get('connect');
+    if (target && Object.hasOwn(topImgs, target)) topImgs[target].parentElement.focus({ preventScroll: true });
+  }
   function setDark(on) {
     const ink = on ? '#E8E6DF' : '#151414';
     MODELS.chatgpt = ink;

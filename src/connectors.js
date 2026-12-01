@@ -43,17 +43,17 @@ export function fromSummary(m, agents) {
   const agentTools = agents ? Object.fromEntries(agents.map(a => [a.id, (a.tools || []).map(t => {
     const n = norm(t); const hit = (m.servers || []).find(s => s.key === n || norm(s.name) === n || s.id === t); return hit ? (hit.key || hit.id) : n;
   })])) : null;
-  return { live: true, byDept, logos, status, shared, names, off, agentTools, servers: m.servers || [], tools: !!m.tools, web: !!m.web };
+  return { live: true, byDept, logos, status, shared, names, off, agentTools, servers: m.servers || [], refreshing: !!m.refreshing, tools: !!m.tools, web: !!m.web };
 }
 
-export async function loadConnectors({ timeout = 25000 } = {}) {
+export async function loadConnectors({ timeout = 90000 } = {}) {
   if (!location.protocol.startsWith('http')) return null;
   try {
     const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), timeout);
     const [m, a] = await Promise.all([fetch('/api/mcp', { signal: ctl.signal }).then(r => r.ok ? r.json() : null),
                                       fetch('/api/agents', { signal: ctl.signal }).then(r => r.ok ? r.json() : null).catch(() => null)]);
     clearTimeout(t);
-    if (!m) return null;
+    if (!m) return fromSummary({ servers: [] });
     return fromSummary(m, a && a.agents);
-  } catch { return null; }
+  } catch { return fromSummary({ servers: [] }); }
 }

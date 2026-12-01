@@ -6,9 +6,8 @@
 // its department's hub). The Task Status panel carries a small Brain strip — last read, notes
 // added today, Open the Brain — and G / clicking the pod opens the full-screen Obsidian graph.
 import * as THREE from 'three';
-import { BRAIN as BRAIN0 } from './braingraph.js';
 import { PROFILE } from './profile.js';
-const BRAIN = (PROFILE && PROFILE.graph && PROFILE.graph.nodes && PROFILE.graph.nodes.length) ? PROFILE.graph : BRAIN0; // INDUSTRY PROFILE: the demo company's own graph
+const BRAIN = { nodes: [], links: [], floor: [], notes: 0 };
 import { AGENTS } from './data.js';
 
 const GROUP_COL = {
@@ -131,7 +130,7 @@ export function initBrain({ scene, brainGroup, getR, esc, hud, toScreen, getCame
     }
     fx.push({ sprite: s, line, born: performance.now() });
   }
-  let quiet = false; // V3.5 (AJ: "the alerts on the Brain are distracting"): a live office shows only REAL reads and writes — no theatre glints, no ambient pulse
+  let quiet = true; // V3.5 (AJ: "the alerts on the Brain are distracting"): a live office shows only REAL reads and writes — no theatre glints, no ambient pulse
   function setQuiet(on) { quiet = !!on; }
   function read(agentId) {
     const a = agentOf(agentId); if (!a) return;
@@ -161,7 +160,7 @@ export function initBrain({ scene, brainGroup, getR, esc, hud, toScreen, getCame
   }
   // LIVE: replace the graph with the server's (the user's real vault), keeping today's state
   function setGraph(g) {
-    if (!g || !g.nodes || !g.nodes.length) return;
+    if (!g || !Array.isArray(g.nodes)) return;
     const today = new Date().toISOString().slice(0, 10);
     nodes = g.nodes.map((n, i) => ({ ...n, i, fresh: n.g === 'Agents Office' && n.id.startsWith(today) })); // notes the office wrote today glow green
     links = g.links.map(([a, b]) => [a, b]);

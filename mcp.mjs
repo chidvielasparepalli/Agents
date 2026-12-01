@@ -59,6 +59,13 @@ const STATUS = { '✔': 'connected', '✓': 'connected', '!': 'needs-auth', '✗
 
 let servers = [];        // the last discovery, enriched by fromInit()
 let discoveredAt = 0;
+let isCodex = false;
+let discoveryError = '';
+export function setCodexServers(rows, error = '') {
+  discoveryError = error;
+  servers = rows.map(row => ({ ...make(row.id, '', row.status), ...row, source: 'codex' }));
+  discoveredAt = Date.now();
+}
 let cfgMcp = { allow: [], deny: [], departments: {} };
 let cfgWeb = true;
 let cfgBrowser = true; // V3.2 (16 Sep): Claude in Chrome for the agents
@@ -66,7 +73,8 @@ let cfgBrowser = true; // V3.2 (16 Sep): Claude in Chrome for the agents
 export function configure(cfg) {
   cfgMcp = { allow: [], deny: [], departments: {}, ...(cfg.mcp || {}) };
   cfgWeb = cfg.tools?.web !== false;
-  cfgBrowser = cfg.tools?.browser !== false;
+  isCodex = cfg.backend === 'codex';
+  cfgBrowser = !isCodex && cfg.tools?.browser !== false;
 }
 const matches = (s, x) => { const n = norm(x); return n && (norm(s.name) === n || s.id === x || s.key === n || toolId(x) === s.id); };
 const denied = s => cfgMcp.deny.some(x => matches(s, x));
@@ -147,17 +155,18 @@ export function allowedTools() {
 export const keyOf = toolName => { const m = /^mcp__(.+?)__/.exec(toolName); if (!m) return null; const s = servers.find(x => x.id === m[1]); return s ? (s.key || s.id) : m[1]; };
 export const namesOf = toolNames => [...new Set(toolNames.map(n => { const m = /^mcp__(.+?)__/.exec(n); if (m) { const s = servers.find(x => x.id === m[1]); return s ? s.name : m[1]; } return n === 'WebSearch' ? 'web search' : n === 'WebFetch' ? 'web fetch' : null; }).filter(Boolean))];
 export function summary() {
-  return { discoveredAt, web: cfgWeb, browser: { on: cfgBrowser, ...browserState() }, servers: servers.map(s => ({ ...s, allowed: allowed(s), denied: denied(s) })) };
+  return { discoveredAt, discoveryError, web: cfgWeb, browser: { on: cfgBrowser, ...(isCodex ? {} : browserState()) }, servers: servers.map(s => ({ ...s, allowed: allowed(s), denied: denied(s) })) };
 }
 const browserUsable = () => usable().some(s => s.id === BROWSER);
 // the line an agent reads about its tools
 export function promptText(agentTools = []) {
   const u = usable().filter(s => s.id !== BROWSER), browser = browserUsable();
+  if (isCodex && !u.length) return 'TOOLS\nNo business apps are available. Say so when a request needs one.' + (cfgWeb ? ' Web search is available.' : '');
   if (!u.length && !browser) return cfgWeb ? 'TOOLS\nYou have web search and web fetch. No business connectors are connected yet.' : 'TOOLS\nNone. Work from the notes.';
   const lines = u.map(s => `- ${s.name} (mcp__${s.id}__*)${s.tools.length ? ': ' + s.tools.slice(0, 12).join(', ') + (s.tools.length > 12 ? '…' : '') : ''}`);
   if (browser) lines.push(`- The owner's Chrome browser (mcp__${BROWSER}__*): open tabs, read pages, search, fill forms — on any site the owner is signed in to (their web apps, portals, dashboards)`);
   const mine = u.filter(s => agentTools.some(k => k === s.key || norm(k) === norm(s.name)));
-  return 'TOOLS\nYou can call these connectors:\n' + lines.join('\n') + (cfgWeb ? '\n- Web search and web fetch' : '') +
+  return 'TOOLS\nYou can call these connectors:\n' + lines.join('\n') + (cfgWeb ? (isCodex ? '\n- Web search' : '\n- Web search and web fetch') : '') +
     (mine.length ? `\nYour usual tools: ${mine.map(s => s.name).join(', ')}.` : '') +
     '\nRules: read freely (search, list, fetch) when it makes the work better. Anything that sends, posts, pays, deletes or changes data outside this machine — do it ONLY when the owner\'s request explicitly asks for that exact action; otherwise prepare it and say what you would send. Never ask the owner a question mid-task; make a reasonable assumption and mark it (assumed).' +
     (browser ? '\nThe browser is the owner\'s own: use it when a connector cannot do the job or the owner names a website. Look and read freely; type into a form, submit, post, send, buy or change anything on a site ONLY when the task explicitly asks for that exact action. If a page wants a login, a code or a CAPTCHA, stop there and say so. Prefer a connector when one covers the same app. Close the tabs you opened.' : '');

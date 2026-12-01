@@ -1,7 +1,8 @@
 {
-  "name": "Northgate Studio",
+  "name": "Agents Office",
   "brain": "./brain",
   "port": 4520,
+  "backend": "codex",
   "model": "sonnet",
   "mcp": { "allow": [], "deny": [], "departments": {} },
   "tools": { "web": true, "browser": true },
