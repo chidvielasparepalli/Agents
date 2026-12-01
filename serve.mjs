@@ -650,7 +650,7 @@ const agentsOut = () => { const setup = setupMap(); return AGENTS.map(a => ({ id
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   const host = req.headers.host;
-  if (process.env.AO_CLOUD === '1') {
+  if ((process.env.AO_CLOUD === '1' || process.env.RENDER === 'true')) {
     if (url.pathname === '/healthz' && req.method === 'GET') return json(res, 200, { ok: true });
     const origin = req.headers.origin;
     if (origin && origin !== process.env.AO_FRONTEND_ORIGIN) return json(res, 403, { error: 'Origin not allowed' });
@@ -828,7 +828,7 @@ const server = http.createServer(async (req, res) => {
     json(res, 404, { error: 'not found' });
   } catch (e) { console.error(e); json(res, 500, { error: e.message }); }
 });
-server.listen(cfg.port, process.env.AO_CLOUD === '1' ? '0.0.0.0' : '127.0.0.1', () => {
+server.listen(cfg.port, (process.env.AO_CLOUD === '1' || process.env.RENDER === 'true') ? '0.0.0.0' : '127.0.0.1', () => {
   console.log(`Agents Office ${version} → http://localhost:${cfg.port}`);
   console.log(`  business: ${cfg.name}   brain: ${BRAIN} (${graph.notes} notes, ${graph.links.length} links)   backend: ${backend} · ${modelName(cfg.model)}${cfg.effort ? ' · effort ' + cfg.effort : ''} by default`);
   if (!codex) getUsage(true).then(u => console.log(u.source === 'claude' ? `  usage: session ${u.session?.percent ?? '—'}% · week ${u.week?.percent ?? '—'}% (your Claude plan, as Claude Code shows it)` : `  usage: Claude's gauge unavailable (${u.reason}) — showing the office's own count`)).catch(() => {});
