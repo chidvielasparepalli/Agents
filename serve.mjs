@@ -661,7 +661,6 @@ const server = http.createServer(async (req, res) => {
       res.setHeader('WWW-Authenticate', 'Basic realm="Agents Office"');
       return json(res, 401, { error: 'Authentication required' });
     }
-    if (!process.env.ANTHROPIC_API_KEY && req.method !== 'GET') return json(res, 503, { error: 'Cloud AI provider is not configured' });
   } else {
   if (![ `localhost:${cfg.port}`, `127.0.0.1:${cfg.port}` ].includes(host) ||
       (req.headers.origin && req.headers.origin !== 'http://' + host)) return json(res, 403, { error: 'Use the local office URL' });
