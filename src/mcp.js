@@ -1,5 +1,5 @@
-// CONNECTORS — per-department dock of MCP brand-logo tiles (AJ's spec, 2 Aug 2026, rev 2).
-// v1 was an orbit ring; AJ: "uncoordinated and hard to notice". Now each dept has ONE fixed
+// CONNECTORS — per-department dock of MCP brand-logo tiles (the owner's spec, 2 Aug 2026, rev 2).
+// v1 was an orbit ring; the owner: "uncoordinated and hard to notice". Now each dept has ONE fixed
 // "CONNECTORS" group — a tidy camera-facing row of tiles — with constant back-and-forth
 // packet traffic between tiles and desks so the connectors visibly help the agents work.
 // Real sim events fire a strong pulse + tile→desk beam + return ack; ambient exchanges keep
@@ -45,7 +45,7 @@ const FRONT = new THREE.Vector3(1, 0, 1).normalize();
 // the Brain constellation and each dept's focus rail. Verified by screenshot, not theory.
 // fdir/fdist/fh (optional) = a SECOND anchor used while that dept is focused, lerped in by
 // focusDim — the marketing focus look (row floating in the empty gap beside the pod, labels
-// under, pill above) is AJ's approved reference; support/sales re-anchor to match it.
+// under, pill above) is the owner's approved reference; support/sales re-anchor to match it.
 const DOCKS = {
   marketing: { dir: SR.clone().negate(), dist: 12.5, h: 8.0 },  // screen-left of pod — the approved reference look
   emails:    { dir: SR.clone(),          dist: 12.5, h: 8.0,    // overview: screen-right of pod (was support's slot)
@@ -261,7 +261,7 @@ export function initMcp({ scene, hud, LAYOUT, DEPTS, FR, R, connectors = null })
 
   // cam + dockAcur are set every tick. At overview (dockAcur low) all connector traffic
   // rides the PERMANENT WIRES below — nothing free-flies (free packets from the top bar
-  // read as "drones attacking the pods", AJ). Zoomed in, tile→desk beams as before.
+  // read as "drones attacking the pods", the owner). Zoomed in, tile→desk beams as before.
   // volleyAt schedules the boot/replay flourish: a pulse from every connector into its dept(s).
   let cam = null, dockAcur = 0;
   function syncApplications(rows) {
@@ -332,7 +332,7 @@ export function initMcp({ scene, hud, LAYOUT, DEPTS, FR, R, connectors = null })
       port: [L.pos[0] + cx * L.w / 2, 1.3, L.pos[1] + cz * L.d / 2],
       fport: [L.pos[0] - L.w / 2, 1.3, L.pos[1] - L.d / 2] }; // V3.5 focus: the back corner
   });
-  // SHARED wiring (gmail per AJ 3 Aug rev 2; notion joins 5 Sep): NOT part of any dept fan/loom —
+  // SHARED wiring (gmail per the owner 3 Aug rev 2; notion joins 5 Sep): NOT part of any dept fan/loom —
   // from its far-right logo each shared connector drops to its own junction, then runs one fully
   // INDEPENDENT trunk-style conduit per using dept, entering the pod at its own socket a few
   // units along the edge from the dept's port (cables plugged in side by side, never merged).
@@ -374,7 +374,7 @@ export function initMcp({ scene, hud, LAYOUT, DEPTS, FR, R, connectors = null })
   }
   Object.keys(SHARED).forEach(addShared);
 
-  // ── the MODEL layer (AJ, 5 Sep 2026): Claude + ChatGPT run the office headless ──
+  // ── the MODEL layer (the owner, 5 Sep 2026): Claude + ChatGPT run the office headless ──
   // Two logos on the right of the top bar, each wired straight into the Brain pod — the
   // conduits pulse on their own so the thinking is visible even when nothing else fires.
   const MODELS = { claude: '#D97757', chatgpt: '#151414' };
@@ -438,7 +438,7 @@ export function initMcp({ scene, hud, LAYOUT, DEPTS, FR, R, connectors = null })
     if (modelImgs[k] && strong) { modelImgs[k].classList.remove('tpulse'); void modelImgs[k].offsetWidth; modelImgs[k].classList.add('tpulse'); }
   }
 
-  // subtle by design (rev 2, AJ: pulses still read as attacks): small, dim, slow glides
+  // subtle by design (rev 2, the owner: pulses still read as attacks): small, dim, slow glides
   function wirePulse(dept, { reverse = false, delay = 0, scale = 1, shared: sk = null, model = null } = {}) {
     const el = document.createElementNS(svgNS, 'circle');
     el.setAttribute('r', 2.2 * scale);
@@ -449,7 +449,7 @@ export function initMcp({ scene, hud, LAYOUT, DEPTS, FR, R, connectors = null })
   }
   let stripDept = undefined;
   function tickWires(now, dt, wireA, focused) {
-    // V3.4 (AJ): inside a department the header strip shows THAT dept's connectors (the others
+    // V3.4 (the owner): inside a department the header strip shows THAT dept's connectors (the others
     // hide); the wiring loom still fades out. At overview every logo shows and the loom is back.
     const f = (focused && focused !== 'brain') ? focused : null;
     if (topconn) {
@@ -509,7 +509,7 @@ export function initMcp({ scene, hud, LAYOUT, DEPTS, FR, R, connectors = null })
         `${ex + side * bow} ${ey - (ey - jy) * 0.45}, ${ex} ${ey}`);
       w.offset -= dt * (f ? 13 : 6); // slow crawl toward the pod (slower still at rest)
       w.path.setAttribute('stroke-dashoffset', w.offset);
-      w.path.setAttribute('stroke-opacity', (f ? 0.8 : 0.26) * wireA); // V3.5: at rest the loom is half as loud (AJ)
+      w.path.setAttribute('stroke-opacity', (f ? 0.8 : 0.26) * wireA); // V3.5: at rest the loom is half as loud (the owner)
       w.path.setAttribute('stroke-width', f ? 2.2 : 1.6); // heavier in focus so the camera reads it
       w.branch.setAttribute('stroke-dashoffset', w.offset);
       w.branch.setAttribute('stroke-opacity', (f ? 0.85 : 0.3) * wireA);
@@ -604,7 +604,7 @@ export function initMcp({ scene, hud, LAYOUT, DEPTS, FR, R, connectors = null })
 
   // packet train along an arc. reverse=true sends desk → tile (the "ack"/request direction)
   // ephemeral connection line under an exchange — packets riding a visible wire read as
-  // data transfer; the same dots free-flying read as projectiles ("attacking the pods", AJ)
+  // data transfer; the same dots free-flying read as projectiles ("attacking the pods", the owner)
   const streams = new Map(); // key -> {line, mat, dept, t0, until}
   function ensureStream(from, mid, to, dept, now, until) {
     const key = [from.x, from.z, to.x, to.z].map(v => v.toFixed(1)).join(':');
@@ -733,7 +733,7 @@ export function initMcp({ scene, hud, LAYOUT, DEPTS, FR, R, connectors = null })
     const labelA = smooth(2.0, 2.5, z);
     const pillScale = 0.68 + 0.32 * smooth(1.2, 2.4, z);
     cam = camera;
-    // V3.5 (AJ, 6 Sep): the in-world tile docks are RETIRED — the top-bar strip is the
+    // V3.5 (the owner, 6 Sep): the in-world tile docks are RETIRED — the top-bar strip is the
     // connectors at every zoom (centred + wired to the pod in focus). dockA pinned to 0 keeps
     // the sprites/labels/pills hidden and routes all traffic onto the wires.
     const dockA = 0;

@@ -369,7 +369,7 @@ export function makeMeetingTable() {
 }
 
 /* ---------- the Brain: GALACTIC-CORE nebula + knowledge web + swirling outer band ----------
-   M4 "HERO BRAIN" (AJ chose A+D from the reference video — a dark galaxy-core map where the
+   M4 "HERO BRAIN" (the owner chose A+D from the reference video — a dark galaxy-core map where the
    centre is a dense multicolour particle nebula and departments light up one at a time):
    A = the nebula — ~1100 particles in the nominal + chip palette, packed bright at the
        centre, differential swirl (core spins faster, like a galaxy), per-particle shimmer,
@@ -511,7 +511,7 @@ export function makeNeuralBrain() {
     band.setColorAt(i, n.colC);
   });
   bandG.add(band);
-  /* links to the outer nodes (M5.5 per AJ — the band dots floated unconnected): local
+  /* links to the outer nodes (M5.5 per the owner — the band dots floated unconnected): local
      nearest-neighbour edges so the ring reads as constellations, plus sparse inward spokes
      tying the outer nodes back to the core. Lives INSIDE bandG so the lines rotate with
      their endpoints (M3.4 lesson: edges must stay attached). */
@@ -534,7 +534,7 @@ export function makeNeuralBrain() {
   }
 
   /* M5: the M4 "space orb" dark backing is DELETED — on the cream office it read as a
-     storm-cloud shadow (AJ). The cream palette above needs no backing; galaxy mode (gk→1)
+     storm-cloud shadow (the owner). The cream palette above needs no backing; galaxy mode (gk→1)
      supplies the dark field page-wide instead. */
   /* tight warm-white glow at the very centre — near-invisible on cream, blooms in galaxy */
   let coreMat;

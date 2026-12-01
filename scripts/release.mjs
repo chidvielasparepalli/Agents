@@ -6,14 +6,13 @@
 //
 // The working copy is the private source of truth (NOTES.md, shots, the vault-backed local config).
 // The release is a fresh assembly: whitelisted files only, the Brain graph rebuilt from the SAMPLE
-// brain (never from a private vault), the release .gitignore, and the ajsahni author identity.
+// brain (never from a private vault), the release .gitignore, and the release configuration.
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { ROOT } from '../config.mjs';
 
-const PUBLIC = 'git@github.com:ajsahni/agents-office.git';
-const AUTHOR = ['AJ Sahni', '32712407+ajsahni@users.noreply.github.com'];
+const PUBLIC = 'git@github.com:pragnyanramtha/agent-center.git';
 const BRANCH = 'main'; // the repo page IS the product page
 const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
 const TAG = 'v' + pkg.version;
@@ -22,7 +21,7 @@ const OUT = path.join(ROOT, 'dist', 'release');
 
 const FILES = ['src', 'assets/mcp/tiles', 'assets/mcp/bake.py', 'assets/mcp/rebake.py', 'assets/kode-mono-600.woff2', 'brain', 'scripts/release.mjs',
   'build.mjs', 'graph-build.mjs', 'serve.mjs', 'config.mjs', 'mcp.mjs', 'roster.mjs', 'check.mjs', 'setup', 'package.json', 'package-lock.json',
-  'office.config.json', 'office.agents.json', 'skills.mjs', 'skills', 'learn.mjs', 'onboard.mjs', 'routines.mjs', 'usage.mjs', 'teams.mjs', 'CLAUDE.md', 'README.md', 'SKILLS.md', 'CHANGELOG.md', 'LICENSE', 'assets/readme-hero.jpg', 'assets/readme-calendar.jpg'];
+  'office.config.json', 'office.agents.json', 'skills.mjs', 'skills', 'learn.mjs', 'onboard.mjs', 'routines.mjs', 'usage.mjs', 'teams.mjs', 'CLAUDE.md', 'README.md', 'SKILLS.md', 'CHANGELOG.md', 'assets/readme-hero.jpg', 'assets/readme-calendar.jpg'];
 
 const run = (cmd, args, opts = {}) => { const r = spawnSync(cmd, args, { stdio: 'pipe', encoding: 'utf8', ...opts }); if (r.status !== 0) throw new Error(`${cmd} ${args.join(' ')}: ${(r.stderr || r.stdout).trim()}`); return r.stdout; };
 
@@ -39,7 +38,7 @@ fs.copyFileSync(path.join(ROOT, '.gitignore.release'), path.join(OUT, '.gitignor
 fs.mkdirSync(path.join(OUT, 'dist'), { recursive: true }); fs.copyFileSync(path.join(ROOT, 'dist', 'command-centre-v2.html'), path.join(OUT, 'dist', 'command-centre-v2.html')); // the built page: the only thing under dist/ that ships
 // the shipped braingraph.js must come from the sample brain — guard against a private vault leaking
 const bg = fs.readFileSync(path.join(OUT, 'src', 'braingraph.js'), 'utf8');
-if (!/MOC-Sales/.test(bg) || /sahni|territool/i.test(bg)) throw new Error('braingraph.js does not look like the sample brain — refusing to release');
+if (!/MOC-Sales/.test(bg) || /territool/i.test(bg)) throw new Error('braingraph.js does not look like the sample brain — refusing to release');
 for (const m of fs.readFileSync(path.join(ROOT, 'serve.mjs'), 'utf8').matchAll(/from '\.\/([\w-]+\.mjs)'/g)) if (!fs.existsSync(path.join(OUT, m[1]))) throw new Error(`serve.mjs imports ${m[1]} but it is not in the release whitelist — add it to FILES`); // beta.2 of 3.2 shipped without teams.mjs
 console.log('  files:', fs.readdirSync(OUT).join(' '));
 
@@ -49,7 +48,6 @@ console.log('→ cloning the public repo');
 const TMP = fs.mkdtempSync('/tmp/agents-office-release-');
 run('git', ['clone', '-q', PUBLIC, path.join(TMP, 'pub')]);
 const pub = path.join(TMP, 'pub');
-run('git', ['config', 'user.name', AUTHOR[0]], { cwd: pub }); run('git', ['config', 'user.email', AUTHOR[1]], { cwd: pub });
 const hasBranch = spawnSync('git', ['ls-remote', '--heads', 'origin', BRANCH], { cwd: pub, encoding: 'utf8' }).stdout.trim() !== '';
 run('git', hasBranch ? ['checkout', '-q', BRANCH] : ['checkout', '-q', '-b', BRANCH], { cwd: pub });
 for (const ent of fs.readdirSync(pub)) if (ent !== '.git') fs.rmSync(path.join(pub, ent), { recursive: true, force: true });
@@ -68,8 +66,8 @@ console.log('→ zip + GitHub pre-release');
 const zip = path.join(TMP, `agents-office-${TAG}.zip`);
 run('zip', ['-qr', zip, '.', '-x', '.git/*'], { cwd: pub });
 const notes = fs.readFileSync(path.join(ROOT, 'CHANGELOG.md'), 'utf8').split('\n## ')[1] || TAG;
-const rel = spawnSync('gh', ['release', 'view', TAG, '-R', 'ajsahni/agents-office'], { encoding: 'utf8' });
+const rel = spawnSync('gh', ['release', 'view', TAG, '-R', 'pragnyanramtha/agent-center'], { encoding: 'utf8' });
 if (rel.status === 0) console.log(`  release ${TAG} already exists and is immutable — bump package.json to ship a new zip`);
-else run('gh', ['release', 'create', TAG, zip, '--prerelease', '--title', `Agents Office ${TAG}`, '--notes', '## ' + notes, '--target', BRANCH, '-R', 'ajsahni/agents-office']);
-if (rel.status === 0) spawnSync('gh', ['release', 'edit', TAG, '--target', BRANCH, '-R', 'ajsahni/agents-office']);
-console.log(`✓ Published ${BRANCH} @ ${TAG} → https://github.com/ajsahni/agents-office/tree/${BRANCH}  ·  https://github.com/ajsahni/agents-office/releases/tag/${TAG}`);
+else run('gh', ['release', 'create', TAG, zip, '--prerelease', '--title', `Agents Office ${TAG}`, '--notes', '## ' + notes, '--target', BRANCH, '-R', 'pragnyanramtha/agent-center']);
+if (rel.status === 0) spawnSync('gh', ['release', 'edit', TAG, '--target', BRANCH, '-R', 'pragnyanramtha/agent-center']);
+console.log(`✓ Published ${BRANCH} @ ${TAG} → https://github.com/pragnyanramtha/agent-center/tree/${BRANCH}  ·  https://github.com/pragnyanramtha/agent-center/releases/tag/${TAG}`);

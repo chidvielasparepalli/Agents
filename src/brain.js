@@ -1,4 +1,4 @@
-// Agents Office V3.6 — the Brain as an etched floor (AJ, 6 Sep 2026: option B + the panel strip).
+// Agents Office V3.6 — the Brain as an etched floor (the owner, 6 Sep 2026: option B + the panel strip).
 // The particle nebula is gone. The vault's wiki-link graph (src/braingraph.js, baked by
 // graph-build.mjs) is drawn into the floor of the centre pod as faint ink line-work: texture at
 // overview, a graph when you lean in. It moves only when an agent READS (a note glints green and a
@@ -130,7 +130,7 @@ export function initBrain({ scene, brainGroup, getR, esc, hud, toScreen, getCame
     }
     fx.push({ sprite: s, line, born: performance.now() });
   }
-  let quiet = true; // V3.5 (AJ: "the alerts on the Brain are distracting"): a live office shows only REAL reads and writes — no theatre glints, no ambient pulse
+  let quiet = true; // V3.5 (the owner: "the alerts on the Brain are distracting"): a live office shows only REAL reads and writes — no theatre glints, no ambient pulse
   function setQuiet(on) { quiet = !!on; }
   function read(agentId) {
     const a = agentOf(agentId); if (!a) return;

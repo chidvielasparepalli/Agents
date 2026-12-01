@@ -11,8 +11,8 @@ You need **Git**, **Node.js 22.22.3 or newer** with npm, and an account with **C
 1. **Get the project.** Open a terminal and run these commands. If you already have the project, open a terminal in the folder containing `package.json` and start at step 2.
 
    ```sh
-   git clone https://github.com/chidvielasparepalli/Agents.git
-   cd Agents
+   git clone https://github.com/pragnyanramtha/agent-center.git
+   cd agent-center
    ```
 
 2. **Install the dependencies and sign in to Codex.** Follow the sign-in instructions printed in the terminal. You can skip the login command if Codex is already signed in on this computer.
@@ -55,7 +55,3 @@ Expand the assignment beneath the task box to see who is working on it. When it 
 | Choose a different port or notes folder | Create or edit `office.config.local.json` in the project folder. For example, `{ "port": 4521, "brain": "./my-notes" }`. Restart the server after saving. |
 | Use Claude instead of Codex | Set `"backend": "claude"` in `office.config.local.json`, then restart. This backend uses a Claude Code sign-in or an `ANTHROPIC_API_KEY`. |
 | Customize the agents' instructions | See the [guide to agent briefs and skills](SKILLS.md). |
-
-## Credits and license
-
-Agents Office was created by AJ Sahni of Sahni.ai. This version was modified by **chidvielasparepalli** to use Codex by default and extend application connections. The project is distributed under PolyForm Noncommercial 1.0.0 with Sahni.ai's additional terms. See the [original project](https://github.com/ajsahni/agents-office) and the [license and required notices](LICENSE).

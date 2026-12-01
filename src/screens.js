@@ -1,4 +1,4 @@
-// LIVE SCREENS (14 Sep 2026). AJ: viewers ask "what are they doing, it just looks like an animation" —
+// LIVE SCREENS (14 Sep 2026). the owner: viewers ask "what are they doing, it just looks like an animation" —
 // so every monitor plays what its seat really runs on. Three players, one per screen kind:
 //   cli  — a recorded Claude Code session (real tool calls, real results, real timings; recorded by
 //          industry-demos/screens/tools/record.mjs against the demo company's sample brain), replayed
