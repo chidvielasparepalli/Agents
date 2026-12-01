@@ -1,0 +1,10 @@
+{
+  "buildCommand": "npm run build && cp dist/command-centre-v2.html dist/index.html",
+  "outputDirectory": "dist",
+  "rewrites": [
+    {
+      "source": "/api/:path*",
+      "destination": "https://agents-office-backend.onrender.com/api/:path*"
+    }
+  ]
+}
