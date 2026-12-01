@@ -650,8 +650,22 @@ const agentsOut = () => { const setup = setupMap(); return AGENTS.map(a => ({ id
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   const host = req.headers.host;
+  if (process.env.AO_CLOUD === '1') {
+    if (url.pathname === '/healthz' && req.method === 'GET') return json(res, 200, { ok: true });
+    const origin = req.headers.origin;
+    if (origin && origin !== process.env.AO_FRONTEND_ORIGIN) return json(res, 403, { error: 'Origin not allowed' });
+    const password = process.env.AO_CLOUD_PASSWORD;
+    if (!password) return json(res, 503, { error: 'Cloud access is not configured' });
+    const expected = 'Basic ' + Buffer.from('office:' + password).toString('base64');
+    if (req.headers.authorization !== expected) {
+      res.setHeader('WWW-Authenticate', 'Basic realm="Agents Office"');
+      return json(res, 401, { error: 'Authentication required' });
+    }
+    if (!process.env.ANTHROPIC_API_KEY && req.method !== 'GET') return json(res, 503, { error: 'Cloud AI provider is not configured' });
+  } else {
   if (![ `localhost:${cfg.port}`, `127.0.0.1:${cfg.port}` ].includes(host) ||
       (req.headers.origin && req.headers.origin !== 'http://' + host)) return json(res, 403, { error: 'Use the local office URL' });
+  }
   try {
     if (url.pathname === '/api/applications' || url.pathname.startsWith('/api/applications/')) {
       res.setHeader('Cache-Control', 'no-store');
@@ -815,7 +829,7 @@ const server = http.createServer(async (req, res) => {
     json(res, 404, { error: 'not found' });
   } catch (e) { console.error(e); json(res, 500, { error: e.message }); }
 });
-server.listen(cfg.port, '127.0.0.1', () => {
+server.listen(cfg.port, process.env.AO_CLOUD === '1' ? '0.0.0.0' : '127.0.0.1', () => {
   console.log(`Agents Office ${version} → http://localhost:${cfg.port}`);
   console.log(`  business: ${cfg.name}   brain: ${BRAIN} (${graph.notes} notes, ${graph.links.length} links)   backend: ${backend} · ${modelName(cfg.model)}${cfg.effort ? ' · effort ' + cfg.effort : ''} by default`);
   if (!codex) getUsage(true).then(u => console.log(u.source === 'claude' ? `  usage: session ${u.session?.percent ?? '—'}% · week ${u.week?.percent ?? '—'}% (your Claude plan, as Claude Code shows it)` : `  usage: Claude's gauge unavailable (${u.reason}) — showing the office's own count`)).catch(() => {});
