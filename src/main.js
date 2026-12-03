@@ -401,6 +401,18 @@ function makeBubbleSprite() {
   return s;
 }
 
+const sosWall = new THREE.Mesh(
+  new THREE.BoxGeometry(3.8, 4.2, 0.45),
+  new THREE.MeshStandardMaterial({ color: 0x57605b, roughness: 0.8 }),
+);
+sosWall.position.set(4.5, 2.1, LAYOUT.brain.d / 2);
+scene.add(sosWall);
+const sosAnchor = sosWall.position.clone().add(new THREE.Vector3(0, 0.7, 0.25));
+const sosButton = document.getElementById('officeSos');
+const sosOverlay = document.getElementById('sosOverlay');
+const sosStatus = document.getElementById('sosStatus');
+sosButton.addEventListener('click', activateSos);
+
 /* ---------- controls: wheel zoom-to-cursor, drag pan, click to fly ---------- */
 const ray = new THREE.Raycaster();
 const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
@@ -903,15 +915,15 @@ function planMeeting(now) {
   meeting = { a, b, phase: 'gather', endAt: 0 };
 }
 
-function walkStep(r, dt) {
-  const cur = r.person.position, tgt = r.path[r.pathI];
+function walkStep(r, dt, route = r, speed = r.speed) {
+  const cur = r.person.position, tgt = route.path[route.pathI];
   const d = new THREE.Vector3().subVectors(tgt, cur); d.y = 0;
   const dist = d.length();
-  const step = r.speed * dt;
+  const step = speed * dt;
   if (dist <= step) {
     cur.copy(tgt);
-    r.pathI++;
-    if (r.pathI >= r.path.length) return true;
+    route.pathI++;
+    if (route.pathI >= route.path.length) return true;
   } else {
     d.normalize();
     cur.addScaledVector(d, step);
@@ -998,8 +1010,71 @@ function tickEmotes(now, dt) {
     }
   }
 }
-function tickSim(now, dt) {
+let sosUntil = 0;
+const sosRoutes = new Map();
+
+function activateSos() {
+  if (sosUntil) return;
+  sosUntil = performance.now() + 2600;
+  sosOverlay.classList.add('active');
+  sosButton.setAttribute('aria-pressed', 'true');
+  sosStatus.textContent = 'SOS active. Agents are returning to their seats.';
+  try {
+    const Audio = window.AudioContext || window.webkitAudioContext;
+    if (Audio) {
+      const audio = new Audio();
+      const buzzer = audio.createOscillator();
+      const volume = audio.createGain();
+      buzzer.type = 'triangle';
+      buzzer.frequency.value = 560;
+      volume.gain.setValueAtTime(0.085, audio.currentTime);
+      volume.gain.exponentialRampToValueAtTime(0.001, audio.currentTime + 0.38);
+      buzzer.connect(volume).connect(audio.destination);
+      buzzer.onended = () => { void audio.close(); };
+      buzzer.start();
+      buzzer.stop(audio.currentTime + 0.4);
+    }
+  } catch {
+    // The visual alarm also works when audio is unavailable.
+  }
+  meeting = null;
+  bubble.visible = false;
   for (const r of Object.values(R)) {
+    let path = [];
+    if (r.state === 'walking') path = r.path.slice(0, r.pathI).reverse();
+    if (r.state === 'atBrain') path = r.path.slice(0, -1).reverse();
+    if (r.state === 'returning') path = r.path.slice(r.pathI);
+    if (['walking', 'atBrain', 'returning'].includes(r.state)) r.state = 'working';
+    if (path.at(-1)?.distanceToSquared(r.seat) !== 0) path.push(r.seat);
+    const { x, z } = r.person.position;
+    if (Math.hypot(x - r.seat.x, z - r.seat.z) > 0.16 || path.length > 1) {
+      sosRoutes.set(r, { path, pathI: 0 });
+    }
+    spawnEmote(r, '!');
+  }
+}
+
+function tickSim(now, dt) {
+  if (sosUntil && now >= sosUntil && !sosRoutes.size) {
+    sosUntil = 0;
+    sosOverlay.classList.remove('active');
+    sosButton.setAttribute('aria-pressed', 'false');
+    sosStatus.textContent = 'All agents are back at their seats.';
+  }
+  for (const r of Object.values(R)) {
+    if (sosUntil) {
+      const route = sosRoutes.get(r);
+      if (route) {
+        posePerson(r.person, 'walk', now * 1.6);
+        r.person.userData.headG.rotation.x = 0.16;
+        if (!walkStep(r, dt, route, r.speed * 1.85)) continue;
+        sosRoutes.delete(r);
+      }
+      r.person.position.copy(r.seat);
+      r.person.rotation.y = r.seatRot;
+      poseWork(r.person, 'type', now, dt);
+      continue;
+    }
     if (r.state === 'working') {
       let mode;
       if (r.cheerUntil && now < r.cheerUntil) mode = 'cheer';
@@ -1050,7 +1125,7 @@ function tickSim(now, dt) {
   }
   // stuck agents STAND, face the camera and WAVE under their pulsing ⚠ (the owner's spec)
   for (const r of Object.values(R)) {
-    if (r.state === 'stuck') {
+    if (r.state === 'stuck' && !sosUntil) {
       poseWork(r.person, 'wave', now + r.bob * 500, dt);
       applyStandAndFacing(r, 'wave', now, dt);
       const p = r.person.position;
@@ -1074,6 +1149,9 @@ function toScreen(p) {
 function smooth(a, b, x) { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); }
 
 function tickLOD() {
+  const [sosX, sosY] = toScreen(sosAnchor);
+  sosButton.hidden = sosX < 0 || sosX > innerWidth || sosY < 0 || sosY > innerHeight;
+  sosButton.style.transform = 'translate(' + sosX + 'px,' + sosY + 'px) translate(-50%,-50%)';
   const z = view.zoom;
   const detail = smooth(1.75, 2.5, z);
   const pillA = smooth(1.45, 1.85, z); // pills stay on at near — they name the agents
@@ -1206,7 +1284,7 @@ function loop(now) {
   applyCamera();
   tickDim(dt);
   tickSim(now, dt);
-  if (hero) hero.tick(now, dt);
+  if (hero && !sosUntil) hero.tick(now, dt);
   tickLOD();
   tasks.tick(now);
   mcp.tick(now, dt, view, camera, focused, focusDim);
